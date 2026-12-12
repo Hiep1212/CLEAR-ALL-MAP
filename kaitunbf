@@ -10,9 +10,68 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local CollectionService = game:GetService("CollectionService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+local VirtualUser = game:GetService("VirtualUser")
 local LocalPlayer = Players.LocalPlayer
 
 local Kaitun = {}
+local RuntimeHelpers = {}
+
+-- Shared runtime state & forward declarations (eliminates undefined-global runtime errors)
+local Character = LocalPlayer and LocalPlayer.Character
+if LocalPlayer then
+    LocalPlayer.CharacterAdded:Connect(function(newChar)
+        Character = newChar
+    end)
+end
+
+local NAH = (getgenv and getgenv().NAH) or {}
+local CommF = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("CommF_")
+local SeaIndex = (game.PlaceId == 2753915549 and 1)
+    or (game.PlaceId == 4442272183 and 2)
+    or (game.PlaceId == 7449423635 and 3)
+    or 1
+local LevelMax = 2800
+
+local ScriptStorage = {
+    PlayerData = LocalPlayer and LocalPlayer:FindFirstChild("Data"),
+    PlrInventory = {},
+    Tools = {},
+    BossSpawn = {},
+    MobSpawns = {},
+}
+local Bosses = {}
+local BossReqs = {}
+local HaveBoss = nil
+local ServerData = { ServerFruit = {} }
+local DataSave = {}
+local MLLV = {}
+local GotMelee = {}
+local StateAdded = {}
+local taskFunctions = {}
+local ActiveConnections = {}
+local BringMobState = {}
+local FastAttack = {}
+local QuestsCFrame = {}
+local Quests = nil
+local GuideModule = nil
+local Net = nil
+
+local LastSpin, LastBring, CFrame_Mob, MeleeMasteryConnection, FoundLegendarySword
+local tween, Noclipping, m2, BackpackandCharacter, LastServersDataPulled, CachedServers, OldPosition
+local SUCCESS_FLAGS, COMBAT_REMOTE_THREAD, SUCCESS_HIT, HIT_FUNCTION
+local ChipName, PlrData, NoClip, GetNearSpawn, LoadItem, CheckOwnedItem, browhat
+
+-- Bare function & table aliases bound after Section 16 (preserves internal calls without Kaitun. prefix)
+local GetDistance, TP1, KillNigga, IsPlayerAlive, Notify, CheckBackPack, GetWeapon
+local HopServer, TeleportWorld, AutoL, AutoMeleeMasteryCheck, AutoMeleeFunc
+local GetQuest, FarmMobByLevel, CheckBossQuest, CheckQuestByLevel, IsHavingQuest
+local CheckCurrentQuestMob, GetQuestTitleText, CheckMob, CheckMobPirateRaid, KillMobList
+local AutoHallowScythe, RemoveLevelTitle, TeleportSpawnMob, CanUseGate, SSS, q1
+local SetMeleeWait, GetMTRL, CheckMaterialCount, HasLightningBolt, ElectroTripReady
+local MarkElectroTrip, checkfireessence, SaveSettings2, LoadSettings2, buglog, PostWebhook
+local AllMelees, AllFuncs, AllBosses, FuncRequirements, FakeGuideModule, CFrameQuest
+local NPCsMelee, MeleeReqs, MeleeDatas, GodMaterials
 
 -- ============================================================================
 -- SECTION 1: Core Utilities & Movement Helpers
@@ -389,8 +448,8 @@ function Kaitun.HitTarget(target)
     if typeof(target) ~= "Instance" then
         return nil
     end
-    local fallback = target:IsA("BasePart") and target
-        or target.PrimaryPart
+    local fallback = (target:IsA("BasePart") and target)
+        or (target:IsA("Model") and target.PrimaryPart)
         or target:FindFirstChildWhichIsA("BasePart", true)
 
     for _, part in ipairs(CollectionService:GetTagged("M1HitRegistry")) do
@@ -399,6 +458,36 @@ function Kaitun.HitTarget(target)
         end
     end
     return fallback
+end
+
+-- Helper used by Secret Quest MomentSteps to perform a single M1 hit on a BasePart/Model.
+function Kaitun.HitPart(part)
+    local hit = Kaitun.HitTarget(part)
+    if not hit then
+        return false
+    end
+    Kaitun.EquipWeapon()
+    if FastAttack and type(FastAttack.attack) == "function" then
+        pcall(FastAttack.attack, FastAttack, hit)
+    else
+        pcall(Kaitun.ClickCenterScreen)
+    end
+    return true
+end
+
+-- Helper used by Secret Quest MomentSteps to repeatedly hit a destructible part until timeout or stopFn().
+function Kaitun.SmashPart(part, duration, stopFn)
+    local deadline = tick() + (duration or 8)
+    while tick() < deadline do
+        if stopFn and stopFn() then
+            break
+        end
+        if typeof(part) ~= "Instance" or not part.Parent then
+            break
+        end
+        Kaitun.HitPart(part)
+        task.wait(0.15)
+    end
 end
 
 -- [Stage2 K5079 / cid=361] Equips a specific tool by name or the configured WeaponType (defaults to "Melee").
@@ -783,7 +872,10 @@ end
 
 -- [Stage2 K1626 / cid=100] Formats the active quest's objective text (`Defeat N Mob(cur/req)`).
 function Kaitun.GetQuestTitleText(getActiveQuestFn, getReqCountFn, getCurCountFn, getQuestTitleLabelFn)
-    local active, ok = getActiveQuestFn and getActiveQuestFn()
+    local active, ok = nil, false
+    if getActiveQuestFn then
+        active, ok = getActiveQuestFn()
+    end
     if not ok then
         local label = getQuestTitleLabelFn and getQuestTitleLabelFn()
         return (label and label.Text) or ""
@@ -833,7 +925,10 @@ end
 
 -- [Stage2 K1963 / cid=129] Returns the first incomplete mob name for the active quest.
 function Kaitun.CheckCurrentQuestMob(getActiveQuestFn, getReqCountFn, getCurCountFn)
-    local active, ok = getActiveQuestFn and getActiveQuestFn()
+    local active, ok = nil, false
+    if getActiveQuestFn then
+        active, ok = getActiveQuestFn()
+    end
     if not ok then
         return Kaitun.CheckCurrentQuestMobFromTitle()
     end
@@ -1045,7 +1140,7 @@ end
 
 -- [Stage2 K2221 / cid=142] Tracks equipped/backpack Melee mastery changes into MLLV[name].
 function Kaitun.MeleeCheck(tool)
-    if not tool or typeof(tool) ~= "Instance" or tool.ToolTip ~= "Melee" then
+    if not tool or typeof(tool) ~= "Instance" or not tool:IsA("Tool") or tool.ToolTip ~= "Melee" then
         return
     end
     if MeleeMasteryConnection then
@@ -1362,7 +1457,7 @@ function Kaitun.TriggerPrompts(_, radius)
             end
             if pos and (pos - hrp.Position).Magnitude <= radius then
                 if fireproximityprompt then
-                    fireproximityprompt(inst, inst.HoldDuration or 0)
+                    pcall(fireproximityprompt, inst)
                 else
                     pcall(function()
                         inst:InputHoldBegin()
@@ -3532,7 +3627,8 @@ end
 function Kaitun.CreateAkikiUI(config)
     config = config or {}
     local guiName = config.name or "Akiki"
-    local existing = (gethui and gethui():FindFirstChild(guiName)) or LocalPlayer.PlayerGui:FindFirstChild(guiName)
+    local hudParent = (gethui and gethui()) or (LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui"))
+    local existing = hudParent and hudParent:FindFirstChild(guiName)
     if existing then
         pcall(function()
             existing:Destroy()
@@ -3541,7 +3637,9 @@ function Kaitun.CreateAkikiUI(config)
     local screenGui = Instance.new("ScreenGui")
     screenGui.Name = guiName
     screenGui.DisplayOrder = config.displayOrder or 999
-    screenGui.Parent = (gethui and gethui()) or LocalPlayer.PlayerGui
+    if hudParent then
+        screenGui.Parent = hudParent
+    end
     return screenGui
 end
 
@@ -5709,7 +5807,8 @@ function MomentSteps.BananaTree(self, ctx, getEvent)
             if GetDistance(target) <= 14 then
                 break
             end
-            Kaitun.TP1(CFrame.new(target.Position) * CFrame.new(0, 3, 8))
+            local targetPos = target:IsA("BasePart") and target.Position or target:GetPivot().Position
+            Kaitun.TP1(CFrame.new(targetPos) * CFrame.new(0, 3, 8))
         end
 
         Kaitun.SmashPart(target, 15, function()
@@ -5907,7 +6006,7 @@ function MomentSteps.FortressFlagpole(self, ctx, getEvent, findNPC)
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if hrp then hrp.CFrame = hoverCF end
             if flagpolePrompt and flagpolePrompt.Parent and fireproximityprompt then
-                pcall(fireproximityprompt, flagpolePrompt, flagpolePrompt.HoldDuration or 0)
+                pcall(fireproximityprompt, flagpolePrompt)
             end
             task.wait(0.15)
             local hoistEv = getEvent and getEvent(ctx.name, "Hoist")
@@ -6461,7 +6560,7 @@ Kaitun.MomentSteps = MomentSteps
 -- (Rewritten from the 74 substantial anonymous fn_* callbacks)
 -- ============================================================================
 
-local RuntimeHelpers = {}
+-- RuntimeHelpers forward-declared at top of file so MomentSteps can reference it
 
 -- [fn_199 / K2966] Recursively fills missing keys in target table from defaults
 function RuntimeHelpers.DeepMergeDefaults(defaults, target)
@@ -7003,7 +7102,78 @@ Kaitun.RuntimeHelpers = RuntimeHelpers
 -- SECTION 15: MAIN INITIALIZATION FLOW (CLEAN WIRING FROM 10_Main.lua)
 -- ============================================================================
 
+local function _bindInternalAliases()
+    GetDistance = Kaitun.GetDistance
+    TP1 = Kaitun.TP1
+    KillNigga = Kaitun.KillNigga
+    IsPlayerAlive = Kaitun.IsPlayerAlive
+    Notify = Kaitun.Notify
+    CheckBackPack = Kaitun.CheckBackPack
+    GetWeapon = Kaitun.GetWeapon
+    HopServer = Kaitun.HopServer
+    TeleportWorld = Kaitun.TeleportWorld
+    AutoL = Kaitun.AutoL
+    AutoMeleeMasteryCheck = Kaitun.AutoMeleeMasteryCheck
+    AutoMeleeFunc = Kaitun.AutoMeleeFunc
+    GetQuest = Kaitun.GetQuest
+    FarmMobByLevel = Kaitun.FarmMobByLevel
+    CheckBossQuest = Kaitun.CheckBossQuest
+    CheckQuestByLevel = Kaitun.CheckQuestByLevel
+    IsHavingQuest = Kaitun.IsHavingQuest
+    CheckCurrentQuestMob = Kaitun.CheckCurrentQuestMob
+    GetQuestTitleText = Kaitun.GetQuestTitleText
+    CheckMob = Kaitun.CheckMob
+    CheckMobPirateRaid = Kaitun.CheckMobPirateRaid
+    KillMobList = Kaitun.KillMobList
+    AutoHallowScythe = Kaitun.AutoHallowScythe
+    RemoveLevelTitle = Kaitun.RemoveLevelTitle
+    TeleportSpawnMob = Kaitun.TeleportSpawnMob
+    CanUseGate = Kaitun.CanUseGate
+    SSS = Kaitun.SSS
+    q1 = Kaitun.q1 or Kaitun.HorizontalDistance
+    SetMeleeWait = Kaitun.SetMeleeWait
+    GetMTRL = Kaitun.GetMTRL
+    CheckMaterialCount = Kaitun.CheckMaterialCount
+    HasLightningBolt = Kaitun.HasLightningBolt
+    ElectroTripReady = Kaitun.ElectroTripReady
+    MarkElectroTrip = Kaitun.MarkElectroTrip
+    checkfireessence = Kaitun.checkfireessence
+    SaveSettings2 = Kaitun.SaveSettings2
+    LoadSettings2 = Kaitun.LoadSettings2
+    buglog = Kaitun.buglog
+    PostWebhook = Kaitun.PostWebhook
+
+    AllMelees = Kaitun.AllMelees
+    AllFuncs = Kaitun.AllFuncs
+    AllBosses = Kaitun.AllBosses
+    FuncRequirements = Kaitun.FuncRequirements
+    FakeGuideModule = Kaitun.FakeGuideModule
+    CFrameQuest = Kaitun.CFrameQuest
+    NPCsMelee = Kaitun.NPCsMelee
+    MeleeReqs = Kaitun.MeleeReqs
+    MeleeDatas = Kaitun.MeleeDatas
+    GodMaterials = Kaitun.GodMaterials
+    NoClip = Kaitun.Gameplay and Kaitun.Gameplay.Noclip and Kaitun.Gameplay.Noclip(nil, { LocalPlayer })
+end
+
 function Kaitun.Init()
+    _bindInternalAliases()
+    NAH = (getgenv and getgenv().NAH) or NAH
+    if getgenv then
+        getgenv().NAH = NAH
+    end
+    Character = LocalPlayer and (LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait())
+    pcall(function()
+        CommF = ReplicatedStorage:WaitForChild("Remotes", 15):WaitForChild("CommF_", 15)
+    end)
+    pcall(function()
+        ScriptStorage.PlayerData = LocalPlayer:WaitForChild("Data", 15)
+        PlrData = ScriptStorage.PlayerData
+    end)
+    pcall(function() Quests = require(ReplicatedStorage.Quests) end)
+    pcall(function() GuideModule = require(ReplicatedStorage.GuideModule) end)
+    pcall(function() Net = require(ReplicatedStorage.Modules.Net) end)
+
     -- 1. Load & merge saved melee progression data
     local defaultData = { Melee = {} }
     for _, style in ipairs(Kaitun.AllMelees) do
@@ -7014,10 +7184,10 @@ function Kaitun.Init()
     Kaitun.SaveSettings2()
 
     -- 2. Apply optional FPS cap & low-graphics map optimization
-    if getgenv().NAH and getgenv().NAH.LockFps then
+    if NAH and NAH.LockFps then
         task.spawn(RuntimeHelpers.ApplyFpsCap)
     end
-    if getgenv().NAH and getgenv().NAH.DeleteMap then
+    if NAH and NAH.DeleteMap then
         pcall(RuntimeHelpers.ApplyLowGraphics)
         task.spawn(RuntimeHelpers.OptimizeMapParts)
     end
@@ -7035,12 +7205,18 @@ function Kaitun.Init()
 
     local mobSpawns = {}
     RuntimeHelpers.LoadMobSpawns(mobSpawns)
+    ScriptStorage.MobSpawns = mobSpawns
     pcall(Kaitun.BuildSpawnLocationsByRegion)
     Kaitun.Notify("Loaded MobSpawns...")
 
     -- 4. Connect core UI/world listeners (Kick guard, Fruit scanner, Notifications, CommE)
     pcall(function()
-        game:GetService("CoreGui").RobloxPromptGui.promptOverlay.ChildAdded:Connect(Kaitun.CheckKick)
+        local cg = game:GetService("CoreGui")
+        local rpg = cg and cg:FindFirstChild("RobloxPromptGui")
+        local overlay = rpg and rpg:FindFirstChild("promptOverlay")
+        if overlay then
+            overlay.ChildAdded:Connect(Kaitun.CheckKick)
+        end
     end)
     workspace.ChildAdded:Connect(Kaitun.CheckFruit)
     pcall(function()
@@ -7058,12 +7234,57 @@ function Kaitun.Init()
         end)
     end)
 
-    -- 5. Start Bonus Moments event listener & background gameplay tasks
+    -- 5. Build HUD & start Bonus Moments listener + core gameplay loops
+    pcall(Kaitun.RefreshInventory)
+    local hudGui = Kaitun.CreateAkikiUI({ name = "KaitunGodHUD", displayOrder = 999 })
+    local hudFrame = Instance.new("Frame")
+    hudFrame.Size = UDim2.new(0, 320, 0, 90)
+    hudFrame.Position = UDim2.new(0.5, -160, 0.08, 0)
+    hudFrame.BackgroundTransparency = 1
+    hudFrame.Parent = hudGui
+    local function mkLabel(name, text, yPos, color)
+        local lbl = Instance.new("TextLabel")
+        lbl.Name = name
+        lbl.Size = UDim2.new(1, 0, 0, 26)
+        lbl.Position = UDim2.new(0, 0, 0, yPos)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 20
+        lbl.TextStrokeTransparency = 0.2
+        lbl.TextColor3 = color
+        lbl.Text = text
+        lbl.Parent = hudFrame
+        return lbl
+    end
+    mkLabel("Title", "Kaitun God", 0, Color3.fromRGB(180, 90, 255))
+    local taskLbl = mkLabel("FarmTask", "Task: Loading...", 28, Color3.fromRGB(255, 255, 255))
+    local itemLbl = mkLabel("AutoItem", "Item: Loading...", 56, Color3.fromRGB(255, 255, 255))
+    local hudController = {
+        update = function(_, key, val)
+            if key == "FarmTask" then
+                taskLbl.Text = "Task: " .. tostring(val or "Idle")
+            elseif key == "AutoItem" then
+                itemLbl.Text = "Item: " .. tostring(val or "None")
+            end
+        end,
+    }
+
     local momentEventLog = {}
     local activeMoments = {}
     RuntimeHelpers.StartBonusMomentsListener(momentEventLog, activeMoments)
+
+    local farmQueue = Kaitun.PriorityQueue.new()
+    local raidHelper = {
+        getNextIsland = function() return nil end,
+        AutoRaid = function() task.wait(1) end,
+    }
+    task.spawn(Kaitun.Gameplay.FarmTaskUI(nil, nil, { hudController }))
+    task.spawn(Kaitun.Gameplay.BossChecker(nil, { [1] = Kaitun.BossTracker }))
+    task.spawn(Kaitun.Gameplay.QueuePusher(nil, { Kaitun.TaskPriorities, farmQueue, { nil, nil, nil, 1, {} } }))
+    task.spawn(Kaitun.Gameplay.MainFarmLoop(nil, { raidHelper, farmQueue }))
     task.spawn(Kaitun.Gameplay.HopNearCheck())
     task.spawn(Kaitun.Gameplay.AntiAFKHop())
+    Kaitun.Notify("Kaitun initialized!")
 end
 
 -- ============================================================================
@@ -7282,5 +7503,9 @@ Kaitun.FuncRequirements = {
     end,
 }
 
+
+if not (getgenv and getgenv().KAITUN_NO_AUTO_INIT) then
+    Kaitun.Init()
+end
 
 return Kaitun
