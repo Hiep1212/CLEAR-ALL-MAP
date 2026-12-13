@@ -12,55 +12,124 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 
-local Kaitun = {}
-local RuntimeHelpers = {}
+local Kaitun: any = {}
+local RuntimeHelpers: any = {}
 
--- Shared runtime state & forward declarations (eliminates undefined-global runtime errors)
-local Character = LocalPlayer and LocalPlayer.Character
-if LocalPlayer then
-    LocalPlayer.CharacterAdded:Connect(function(newChar)
-        Character = newChar
-    end)
+-- Shared caches, helpers, and run-lifecycle state
+local _cachedRemotes: any = nil
+local _cachedItemRepSvc: any = nil
+local _cachedItemRepKeys: any = nil
+local _cachedItemConfigStorage: any = nil
+local _itemConfigCache: any = {}
+local _NIL_SENTINEL: any = {}
+local _commFCache: any = {}
+local _kaitunRunId = 0
+
+local function _alwaysTrue()
+    return true
 end
 
-local NAH = (getgenv and getgenv().NAH) or {}
-local CommF = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("CommF_")
+local function _isCurrentRun(runId)
+    if runId ~= _kaitunRunId then
+        return false
+    end
+    if getgenv and getgenv()._KAITUN_RUN_ID ~= nil then
+        return getgenv()._KAITUN_RUN_ID == runId
+    end
+    return true
+end
+
+local function _getItemReplication()
+    if not _cachedItemRepSvc or not _cachedItemRepKeys then
+        local svcInst = ReplicatedStorage:FindFirstChild("ItemReplicationService")
+        local keysInst = svcInst and svcInst:FindFirstChild("Keys")
+        if svcInst and keysInst then
+            local okS, s = pcall(require, svcInst)
+            local okK, k = pcall(require, keysInst)
+            if okS and s then _cachedItemRepSvc = s end
+            if okK and k then _cachedItemRepKeys = k end
+        end
+    end
+    if not _cachedItemConfigStorage then
+        local ic = ReplicatedStorage:FindFirstChild("ItemConfig")
+        local st = ic and ic:FindFirstChild("Storage")
+        if st then
+            local okC, cfg = pcall(require, st)
+            if okC and cfg then _cachedItemConfigStorage = cfg end
+        end
+    end
+    return _cachedItemRepSvc, _cachedItemRepKeys, _cachedItemConfigStorage
+end
+
+local function _cachedCommF(cacheKey, ttl, ...)
+    local now = tick()
+    local entry = _commFCache[cacheKey]
+    if entry and (now - entry.t) < ttl then
+        return table.unpack(entry.vals, 1, entry.n)
+    end
+    local remote = CommF or (ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("CommF_"))
+    if not remote then
+        return nil
+    end
+    local args = table.pack(...)
+    local packed = table.pack(pcall(function()
+        return remote:InvokeServer(table.unpack(args, 1, args.n))
+    end))
+    if not packed[1] then
+        return nil
+    end
+    local resN = packed.n - 1
+    local vals = {}
+    for i = 1, resN do
+        vals[i] = packed[i + 1]
+    end
+    _commFCache[cacheKey] = { t = now, vals = vals, n = resN }
+    return table.unpack(vals, 1, resN)
+end
+
+-- Shared runtime state & forward declarations (eliminates undefined-global runtime errors)
+local Character: any = LocalPlayer and LocalPlayer.Character
+
+local NAH: any = (getgenv and getgenv().NAH) or {}
+local CommF: any = ReplicatedStorage:FindFirstChild("Remotes") and ReplicatedStorage.Remotes:FindFirstChild("CommF_")
 local SeaIndex = (game.PlaceId == 2753915549 and 1)
-    or (game.PlaceId == 4442272183 and 2)
-    or (game.PlaceId == 7449423635 and 3)
+    or ((game.PlaceId == 4442272183 or game.PlaceId == 79091703265657) and 2)
+    or ((game.PlaceId == 7449423635 or game.PlaceId == 100117331123089) and 3)
     or 1
 local LevelMax = 2800
 
-local ScriptStorage = {
+local ScriptStorage: any = {
     PlayerData = LocalPlayer and LocalPlayer:FindFirstChild("Data"),
     PlrInventory = {},
     Tools = {},
     BossSpawn = {},
     MobSpawns = {},
 }
-local Bosses = {}
-local BossReqs = {}
-local HaveBoss = nil
-local ServerData = { ServerFruit = {} }
-local DataSave = {}
-local MLLV = {}
-local GotMelee = {}
-local StateAdded = {}
-local taskFunctions = {}
-local ActiveConnections = {}
-local BringMobState = {}
-local FastAttack = {}
-local QuestsCFrame = {}
-local Quests = nil
-local GuideModule = nil
-local Net = nil
+local Bosses: any = {}
+local BossReqs: any = {}
+local HaveBoss: any = nil
+local ServerData: any = { ServerFruit = {} }
+local DataSave: any = { Melee = {} }
+local MLLV: any = {}
+local GotMelee: any = {}
+local StateAdded: any = {}
+local taskFunctions: any = {}
+local ActiveConnections: any = {}
+local BringMobState: any = {}
+local FastAttack: any = {}
+local QuestsCFrame: any = {}
+local Quests: any = nil
+local GuideModule: any = nil
+local Net: any = nil
 
-local LastSpin, LastBring, CFrame_Mob, MeleeMasteryConnection, FoundLegendarySword
-local tween, Noclipping, m2, BackpackandCharacter, LastServersDataPulled, CachedServers, OldPosition
-local SUCCESS_FLAGS, COMBAT_REMOTE_THREAD, SUCCESS_HIT, HIT_FUNCTION
-local ChipName, PlrData, NoClip, GetNearSpawn, LoadItem, CheckOwnedItem, browhat
+local LastSpin: any, LastBring: any, CFrame_Mob: any, MeleeMasteryConnection: any, FoundLegendarySword: any = 0, 0, nil, nil, nil
+local tween: any, Noclipping: any, m2: any, BackpackandCharacter: any, LastServersDataPulled: any, CachedServers: any, OldPosition: any = nil, nil, nil, nil, nil, nil, nil
+local SUCCESS_FLAGS: any, COMBAT_REMOTE_THREAD: any, SUCCESS_HIT: any, HIT_FUNCTION: any = nil, nil, nil, nil
+local ChipName: any, PlrData: any, NoClip: any, GetNearSpawn: any, LoadItem: any, CheckOwnedItem: any, browhat: any = nil, nil, nil, nil, nil, nil, nil
 
 -- Bare function & table aliases bound after Section 16 (preserves internal calls without Kaitun. prefix)
 local GetDistance, TP1, KillNigga, IsPlayerAlive, Notify, CheckBackPack, GetWeapon
@@ -69,7 +138,7 @@ local GetQuest, FarmMobByLevel, CheckBossQuest, CheckQuestByLevel, IsHavingQuest
 local CheckCurrentQuestMob, GetQuestTitleText, CheckMob, CheckMobPirateRaid, KillMobList
 local AutoHallowScythe, RemoveLevelTitle, TeleportSpawnMob, CanUseGate, SSS, q1
 local SetMeleeWait, GetMTRL, CheckMaterialCount, HasLightningBolt, ElectroTripReady
-local MarkElectroTrip, checkfireessence, SaveSettings2, LoadSettings2, buglog, PostWebhook
+local MarkElectroTrip, checkfireessence, SaveSettings2, LoadSettings2
 local AllMelees, AllFuncs, AllBosses, FuncRequirements, FakeGuideModule, CFrameQuest
 local NPCsMelee, MeleeReqs, MeleeDatas, GodMaterials
 
@@ -105,7 +174,7 @@ end
 
 -- [Stage2 K5506 / cid=404] Euclidean distance between two targets (defaults to Character).
 function Kaitun.GetDistance(fromTarget, toTarget)
-    toTarget = toTarget or Character
+    toTarget = toTarget or (LocalPlayer and LocalPlayer.Character) or Character
     local p1 = Kaitun.GetPosition(fromTarget)
     local p2 = Kaitun.GetPosition(toTarget)
     if p1 and p2 then
@@ -166,7 +235,7 @@ function Kaitun.CalDirection(centerPos)
     if spinAngle > 6000 then
         spinAngle = 60
     end
-    if tick() - LastSpin > 0.5 then
+    if tick() - (LastSpin or 0) > 0.5 then
         spinAngle += 90
         LastSpin = tick()
     end
@@ -278,7 +347,30 @@ function Kaitun.skidymf(model)
 end
 
 -- [Stage2 K5386 / cid=392] Tracks and anchors mob-bringing state around `targetMob` / `anchorCFrame`.
-local bringState = { name = nil, cf = nil, main = nil, last = 0 }
+local bringState = BringMobState
+bringState.last = bringState.last or 0
+local _lastBringPullAt = 0
+
+local function _prepBringPhysics(mob)
+    if not mob:GetAttribute("_kNoCol") then
+        mob:SetAttribute("_kNoCol", true)
+        for _, part in ipairs(mob:GetDescendants()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = false
+            end
+        end
+    end
+    local hrp = mob:FindFirstChild("HumanoidRootPart")
+    if hrp and not hrp:FindFirstChild("god") then
+        local bv = Instance.new("BodyVelocity")
+        bv.Name = "god"
+        bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+        bv.Velocity = Vector3.zero
+        bv.Parent = hrp
+    end
+    return hrp
+end
+
 function Kaitun.BringMob(targetMob, anchorCFrame, resetBringFn)
     local hrp = targetMob and targetMob:FindFirstChild("HumanoidRootPart")
     if not hrp then
@@ -296,8 +388,29 @@ function Kaitun.BringMob(targetMob, anchorCFrame, resetBringFn)
     end
     bringState.name = mobName
     bringState.main = targetMob
-    bringState.last = tick()
-    LastBring = bringState.last
+    local now = tick()
+    bringState.last = now
+    LastBring = now
+
+    if (now - _lastBringPullAt) >= 0.15 then
+        _lastBringPullAt = now
+        local enemiesFolder = workspace:FindFirstChild("Enemies")
+        local anchorCF = bringState.cf
+        if enemiesFolder and anchorCF then
+            local anchorPos = anchorCF.Position
+            for _, enemy in ipairs(enemiesFolder:GetChildren()) do
+                if RemoveLevelTitle(enemy.Name) == mobName and Kaitun.skidymf(enemy) and not enemy:HasTag("Ignore") then
+                    local eHrp = enemy:FindFirstChild("HumanoidRootPart")
+                    if eHrp and (eHrp.Position - anchorPos).Magnitude <= 250 then
+                        pcall(function()
+                            eHrp.CFrame = anchorCF
+                            _prepBringPhysics(enemy)
+                        end)
+                    end
+                end
+            end
+        end
+    end
     return true
 end
 
@@ -306,28 +419,19 @@ function Kaitun.BringNearbyMobs(targetMob, anchorCFrame)
     pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.huge)
     anchorCFrame = anchorCFrame or targetMob.HumanoidRootPart.CFrame
 
-    local nearbyMobs = {}
-    for _, enemy in pairs(workspace.Enemies:GetChildren()) do
-        if Kaitun.skidymf(enemy) and Kaitun.GetDistance(enemy.HumanoidRootPart.CFrame, anchorCFrame) < 300 then
-            table.insert(nearbyMobs, enemy)
-        end
+    local enemiesFolder = workspace:FindFirstChild("Enemies")
+    if not enemiesFolder then
+        return true
     end
-
-    for _, mob in pairs(nearbyMobs) do
-        local hrp = mob:FindFirstChild("HumanoidRootPart")
-        if hrp then
-            hrp.CFrame = anchorCFrame
-            for _, part in pairs(targetMob:GetDescendants()) do
-                if part:IsA("BasePart") or part:IsA("Part") or part:IsA("MeshPart") then
-                    part.CanCollide = false
-                end
-            end
-            if not hrp:FindFirstChild("god") then
-                local bodyVelocity = Instance.new("BodyVelocity")
-                bodyVelocity.Parent = hrp
-                bodyVelocity.Name = "god"
-                bodyVelocity.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
-                bodyVelocity.Velocity = Vector3.new(0, 0, 0)
+    local anchorPos = anchorCFrame.Position
+    for _, mob in ipairs(enemiesFolder:GetChildren()) do
+        if Kaitun.skidymf(mob) then
+            local hrp = mob:FindFirstChild("HumanoidRootPart")
+            if hrp and (hrp.Position - anchorPos).Magnitude < 300 then
+                pcall(function()
+                    hrp.CFrame = anchorCFrame
+                    _prepBringPhysics(mob)
+                end)
             end
         end
     end
@@ -383,22 +487,34 @@ function Kaitun.DetectPartMobBring(mobName, refModel, includeAll, centerPos, pic
 end
 
 -- [Stage2 K3530 / cid=241] Finds nearby enemy HRPs within 60 studs, prioritizing `realmob` then `secondmob` tags.
+local IGNORED_ENEMY_MODELS = {
+    FishBoat = true,
+    Brigade = true,
+    PirateGrandBrigade = true,
+}
+local _getHeadOverlap = OverlapParams.new()
+_getHeadOverlap.FilterType = Enum.RaycastFilterType.Include
+local _getHeadOverlapEnemies = nil
+
 function Kaitun.getHead()
     local targets = {}
     local character = LocalPlayer.Character
     if not character or not character.PrimaryPart then
         return targets
     end
+    local enemies = workspace:FindFirstChild("Enemies")
+    if not enemies then
+        return targets
+    end
+    if _getHeadOverlapEnemies ~= enemies then
+        _getHeadOverlapEnemies = enemies
+        _getHeadOverlap.FilterDescendantsInstances = { enemies }
+    end
 
-    local overlap = OverlapParams.new()
-    overlap.FilterType = Enum.RaycastFilterType.Include
-    overlap.FilterDescendantsInstances = { workspace.Enemies }
-
-    local ignoredModels = { "FishBoat", "Brigade", "PirateGrandBrigade" }
-    local parts = workspace:GetPartBoundsInRadius(character.PrimaryPart.Position, 60, overlap)
+    local parts = workspace:GetPartBoundsInRadius(character.PrimaryPart.Position, 60, _getHeadOverlap)
     for _, part in ipairs(parts) do
         local model = part.Parent
-        if part.Name == "HumanoidRootPart" and model and not table.find(ignoredModels, model.Name) and Kaitun.skidymf(model) then
+        if part.Name == "HumanoidRootPart" and model and not IGNORED_ENEMY_MODELS[model.Name] and Kaitun.skidymf(model) then
             if model:HasTag("realmob") then
                 table.insert(targets, 1, { model, part })
             elseif model:HasTag("secondmob") then
@@ -412,8 +528,12 @@ function Kaitun.getHead()
 end
 
 -- [Stage2 K3149 / cid=215] FastAttack combo & hit registration dispatcher.
+local _cachedRegisterAttack = nil
+local _cachedRegisterHit = nil
+local _lastAttackDiag = 0
+local _lastAttackSendError = 0
 function Kaitun.attack(self, registerAttackRemote, registerHitRemote)
-    if tick() - self.Debounce < 0.3 then
+    if tick() - self.Debounce < 0.15 then
         return
     end
     if self:GetComb() >= 4 then
@@ -422,7 +542,32 @@ function Kaitun.attack(self, registerAttackRemote, registerHitRemote)
         self.Debounce = tick()
     end
 
+    if not registerAttackRemote or not registerHitRemote then
+        if not _cachedRegisterAttack or not _cachedRegisterHit then
+            local modules = ReplicatedStorage:FindFirstChild("Modules")
+            local netFolder = modules and modules:FindFirstChild("Net")
+            if netFolder then
+                _cachedRegisterAttack = _cachedRegisterAttack or netFolder:FindFirstChild("RE/RegisterAttack")
+                _cachedRegisterHit = _cachedRegisterHit or netFolder:FindFirstChild("RE/RegisterHit")
+            end
+            if (not _cachedRegisterAttack or not _cachedRegisterHit) and Net and type(Net.RemoteEvent) == "function" then
+                pcall(function()
+                    _cachedRegisterAttack = _cachedRegisterAttack or Net:RemoteEvent("RegisterAttack")
+                    _cachedRegisterHit = _cachedRegisterHit or Net:RemoteEvent("RegisterHit")
+                end)
+            end
+        end
+        registerAttackRemote = registerAttackRemote or _cachedRegisterAttack
+        registerHitRemote = registerHitRemote or _cachedRegisterHit
+    end
+
     local targets = Kaitun.getHead()
+    if tick() - _lastAttackDiag >= 20 then
+        _lastAttackDiag = tick()
+        print("[ATTACK_DIAG]", "targets=" .. #targets,
+            "registerAttack=" .. tostring(registerAttackRemote ~= nil),
+            "registerHit=" .. tostring(registerHitRemote ~= nil))
+    end
     if #targets == 0 then
         return
     end
@@ -430,7 +575,13 @@ function Kaitun.attack(self, registerAttackRemote, registerHitRemote)
     local primary = table.remove(targets, 1)
     local primaryPart = primary[2]
     if registerAttackRemote then
-        registerAttackRemote:FireServer()
+        local ok, err = pcall(function()
+            registerAttackRemote:FireServer(0)
+        end)
+        if not ok and tick() - _lastAttackSendError >= 20 then
+            _lastAttackSendError = tick()
+            print("[ATTACK_SEND_ERROR] RegisterAttack", tostring(err))
+        end
     end
     if SUCCESS_FLAGS and COMBAT_REMOTE_THREAD and SUCCESS_HIT and HIT_FUNCTION then
         local ok = pcall(HIT_FUNCTION, primaryPart, targets)
@@ -439,7 +590,13 @@ function Kaitun.attack(self, registerAttackRemote, registerHitRemote)
         end
     end
     if registerHitRemote then
-        registerHitRemote:FireServer(primaryPart, targets)
+        local ok, err = pcall(function()
+            registerHitRemote:FireServer(primaryPart, targets)
+        end)
+        if not ok and tick() - _lastAttackSendError >= 20 then
+            _lastAttackSendError = tick()
+            print("[ATTACK_SEND_ERROR] RegisterHit", tostring(err))
+        end
     end
 end
 
@@ -468,7 +625,7 @@ function Kaitun.HitPart(part)
     end
     Kaitun.EquipWeapon()
     if FastAttack and type(FastAttack.attack) == "function" then
-        pcall(FastAttack.attack, FastAttack, hit)
+        pcall(FastAttack.attack, FastAttack)
     else
         pcall(Kaitun.ClickCenterScreen)
     end
@@ -498,7 +655,7 @@ function Kaitun.EquipWeapon(toolName)
         return
     end
     if toolName then
-        wait(0.4)
+        task.wait(0.4)
         local tool = LocalPlayer.Backpack:FindFirstChild(toolName)
         if tool then
             humanoid:EquipTool(tool)
@@ -607,6 +764,29 @@ function Kaitun.KillNigga(target, specialBossNames, mobControlFn)
         return
     end
 
+    if not mobControlFn and Kaitun.Gameplay and type(Kaitun.Gameplay.MobControl) == "function" then
+        local idleBox = { nil, nil, nil, 1, { 0 } }
+        local lastTickBox = { nil, nil, nil, 1, { os.time() } }
+        local attackCountBox = { nil, nil, nil, 1, { 0 } }
+        mobControlFn = Kaitun.Gameplay.MobControl({
+            target,
+            Kaitun.GetDistance,
+            false,
+            Kaitun.BringNearbyMobs,
+            idleBox,
+            target:FindFirstChild("Humanoid"),
+            LocalPlayer,
+            lastTickBox,
+            attackCountBox,
+        })
+    end
+
+    if LocalPlayer.Character and not LocalPlayer.Character:FindFirstChild("HasBuso") and CommF then
+        pcall(function()
+            CommF:InvokeServer("Buso")
+        end)
+    end
+
     getgenv().CurrentFarmTaskDoing = "Killing " .. target.Name
     if specialBossNames and table.find(specialBossNames, target.Name) then
         if Kaitun.GetDistance(target.HumanoidRootPart.CFrame) > 1000 then
@@ -650,7 +830,7 @@ function Kaitun.FarmMobByLevel(targetLevel, skipBoss, bossTracker, onArriveCallb
         if targetLevel <= ScriptStorage.PlayerData.Level.Value then
             if not onBossQuest then
                 GetQuest(bossQuest, true)
-                wait(0.5)
+                task.wait(0.5)
                 return
             end
         elseif not onBossQuest then
@@ -669,7 +849,17 @@ function Kaitun.FarmMobByLevel(targetLevel, skipBoss, bossTracker, onArriveCallb
         hasQuest = IsHavingQuest()
     end
 
-    local targetMob = CheckCurrentQuestMob() or (hasQuest and levelQuest.Mob)
+    if not hasQuest and levelQuest and levelQuest.QuestName then
+        GetQuest(levelQuest, false)
+        task.wait(0.5)
+        return
+    end
+
+    local targetMob = CheckCurrentQuestMob() or (levelQuest and levelQuest.Mob)
+    if not targetMob then
+        task.wait(0.5)
+        return
+    end
     local mob = CheckMob(targetMob)
     if mob then
         KillNigga(mob)
@@ -678,15 +868,17 @@ function Kaitun.FarmMobByLevel(targetLevel, skipBoss, bossTracker, onArriveCallb
 
     getgenv().CurrentFarmTaskDoing = "Waiting For " .. tostring(targetMob)
     CFrame_Mob = TeleportSpawnMob(targetMob)
-    if type(CFrame_Mob) ~= "table" then
-        if not CFrame_Mob then
-            wait(0.5)
-            return
-        end
-        TP1(CFrame_Mob * CFrame.new(0, 30, 0), nil, onArriveCallback)
-    else
-        wait(0.5)
+    if type(CFrame_Mob) == "table" then
+        CFrame_Mob = CFrame_Mob[1]
     end
+    if not CFrame_Mob then
+        task.wait(0.5)
+        return
+    end
+    local stopWhenFound = onArriveCallback or function()
+        return not CheckMob(targetMob)
+    end
+    TP1(CFrame_Mob * CFrame.new(0, 30, 0), nil, stopWhenFound)
 end
 
 -- ============================================================================
@@ -729,6 +921,9 @@ function Kaitun.CheckQuestByLevel(opts, isSea1, isSea2, ignoredQuests)
     local maxLevelCap = isSea1 and 699 or (isSea2 and 1475 or 99999)
 
     for questName, questList in pairs(Quests) do
+        if tostring(questName) == "MarineQuest" then
+            continue
+        end
         for questId, qData in pairs(questList) do
             local req = qData.LevelReq
             for mobName, count in pairs(qData.Task) do
@@ -785,31 +980,20 @@ end
 -- [Stage2 K3918 / cid=276] Selects the highest-level eligible Boss quest (excluding CitizenQuest & BartiloQuest).
 function Kaitun.CheckBossQuest()
     local level = Players.LocalPlayer.Data.Level.Value
-    local questsModule = require(ReplicatedStorage.Quests)
+    local questsModule = Quests or require(ReplicatedStorage.Quests)
     local result = { LevelReq = 0, Mob = "", QuestName = "", QuestId = 0 }
 
     for questName, questList in pairs(questsModule) do
         if questName ~= "CitizenQuest" and questName ~= "BartiloQuest" then
-            for _, qData in pairs(questList) do
-                if qData.LevelReq <= level then
-                    for _, count in pairs(qData.Task) do
-                        if count == 1 then
-                            result.LevelReq = math.max(result.LevelReq, qData.LevelReq)
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    for questName, questList in pairs(questsModule) do
-        if questName ~= "CitizenQuest" and questName ~= "BartiloQuest" then
             for questId, qData in pairs(questList) do
-                if qData.LevelReq == result.LevelReq then
-                    for mobName in pairs(qData.Task) do
-                        result.Mob = mobName
-                        result.QuestName = questName
-                        result.QuestId = questId
+                if qData.LevelReq <= level and qData.LevelReq >= result.LevelReq then
+                    for mobName, count in pairs(qData.Task) do
+                        if count == 1 then
+                            result.LevelReq = qData.LevelReq
+                            result.Mob = mobName
+                            result.QuestName = questName
+                            result.QuestId = questId
+                        end
                     end
                 end
             end
@@ -834,6 +1018,8 @@ function Kaitun.CheckBossQuest()
     return result
 end
 
+local _headlessActiveQuest = nil
+
 -- [Stage2 K5221 / cid=374] Teleports to the quest giver and invokes CommF_("StartQuest", QuestName, QuestId).
 function Kaitun.GetQuest(questData, isBoss)
     getgenv().CurrentFarmTaskDoing = "Getting quest"
@@ -855,7 +1041,55 @@ function Kaitun.GetQuest(questData, isBoss)
         task.wait()
     end
     task.wait(0.7)
-    CommF:InvokeServer("StartQuest", tostring(questData.QuestName), questData.QuestId)
+    local qRes = CommF:InvokeServer("StartQuest", tostring(questData.QuestName), questData.QuestId)
+    print("[QUEST_DIAG]", tostring(questData.QuestName), tostring(questData.QuestId), "result=" .. tostring(qRes))
+    if qRes ~= nil then
+        _headlessActiveQuest = {
+            Mob = questData.Mob,
+            QuestName = questData.QuestName,
+            StartedAt = tick(),
+        }
+    end
+end
+
+local function _findQuestWindowAndLabel()
+    local pg = LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then
+        return nil, nil
+    end
+
+    -- New Blox Fruits React HUD: PlayerGui.HUDRoot.Root.HUD.CoreSafeArea.QuestWindow.Title_1
+    local hudRoot = pg:FindFirstChild("HUDRoot")
+    local root = hudRoot and hudRoot:FindFirstChild("Root")
+    local hud = root and root:FindFirstChild("HUD")
+    local safeArea = hud and hud:FindFirstChild("CoreSafeArea")
+    local qw = safeArea and safeArea:FindFirstChild("QuestWindow")
+    if qw and qw.Visible then
+        local lbl = qw:FindFirstChild("Title_1")
+        if not lbl then
+            for _, child in ipairs(qw:GetChildren()) do
+                if child:IsA("TextLabel") and type(child.Text) == "string" and child.Text ~= "" then
+                    lbl = child
+                    break
+                end
+            end
+        end
+        if lbl and type(lbl.Text) == "string" and lbl.Text ~= "" then
+            return qw, lbl
+        end
+    end
+
+    -- Legacy Blox Fruits Quest UI: PlayerGui.Main.Quest.Container.QuestTitle.Title
+    local main = pg:FindFirstChild("Main")
+    local legacyQuest = main and main:FindFirstChild("Quest")
+    if legacyQuest and legacyQuest.Visible then
+        local cont = legacyQuest:FindFirstChild("Container")
+        local qTitle = cont and cont:FindFirstChild("QuestTitle")
+        local lbl = qTitle and qTitle:FindFirstChild("Title")
+        return legacyQuest, lbl
+    end
+
+    return nil, nil
 end
 
 -- [Stage2 K1278 / cid=71] Checks whether the player currently has an active quest (via QuestController or Quest GUI).
@@ -866,8 +1100,18 @@ function Kaitun.IsHavingQuest(getActiveQuestFn, getQuestGuiFn)
             return active ~= nil
         end
     end
-    local gui = getQuestGuiFn and getQuestGuiFn()
-    return (gui and gui.Visible) or false
+    if getQuestGuiFn then
+        local gui = getQuestGuiFn()
+        return (gui and gui.Visible) or false
+    end
+    local qw = _findQuestWindowAndLabel()
+    if qw ~= nil then
+        return true
+    end
+    if _headlessActiveQuest and (tick() - _headlessActiveQuest.StartedAt) < 45 then
+        return true
+    end
+    return false
 end
 
 -- [Stage2 K1626 / cid=100] Formats the active quest's objective text (`Defeat N Mob(cur/req)`).
@@ -878,6 +1122,10 @@ function Kaitun.GetQuestTitleText(getActiveQuestFn, getReqCountFn, getCurCountFn
     end
     if not ok then
         local label = getQuestTitleLabelFn and getQuestTitleLabelFn()
+        if not label then
+            local _, foundLbl = _findQuestWindowAndLabel()
+            label = foundLbl
+        end
         return (label and label.Text) or ""
     end
     if not active then
@@ -900,6 +1148,9 @@ end
 -- [Stage2 K5751 / cid=414] Parses the current quest mob name from the formatted Quest UI title.
 function Kaitun.CheckCurrentQuestMobFromTitle()
     local title = GetQuestTitleText()
+    if (not title or title == "") and _headlessActiveQuest and (tick() - _headlessActiveQuest.StartedAt) < 45 then
+        return _headlessActiveQuest.Mob
+    end
     if not title or title == "" then
         return nil
     end
@@ -1253,12 +1504,12 @@ function Kaitun.StartLegendarySword(notifySwordFn, swordNameMap, loopSpawnFn)
             notifySwordFn(swordNameMap and swordNameMap[swordKey] or swordKey, swordKey)
         end
         FoundLegendarySword = true
-        delay(1500, function()
+        task.delay(1500, function()
             FoundLegendarySword = false
         end)
     end
     if loopSpawnFn then
-        spawn(loopSpawnFn)
+        task.spawn(loopSpawnFn)
     end
 end
 
@@ -1442,7 +1693,11 @@ function Kaitun.TriggerPrompts(_, radius)
     end
 
     local triggered = false
-    for _, inst in ipairs(workspace:GetDescendants()) do
+    local okQ, prompts = pcall(function()
+        return workspace:QueryDescendants("ProximityPrompt")
+    end)
+    local list = (okQ and type(prompts) == "table") and prompts or workspace:GetDescendants()
+    for _, inst in ipairs(list) do
         if inst:IsA("ProximityPrompt") and inst.Enabled then
             local parent = inst.Parent
             local pos = nil
@@ -1531,14 +1786,17 @@ end
 -- [Stage2 K1347 / cid=79] Refreshes ScriptStorage.PlrInventory and auto-loads configured NAH.TableFruit fruits.
 function Kaitun.RefreshInventory(fetchInventoryFn)
     local invMap = {}
+    fetchInventoryFn = fetchInventoryFn or (RuntimeHelpers and RuntimeHelpers.ReadReplicatedInventory)
     local rawItems = fetchInventoryFn and fetchInventoryFn(true) or {}
     local loadedFruit = false
+    local tblFruit = NAH and NAH.TableFruit
+    local canAutoEat = tblFruit and tblFruit.EatFruit and type(tblFruit.ListFruit) == "table"
 
     for _, item in pairs(rawItems) do
-        if item.Type == "Blox Fruit" and NAH.TableFruit.EatFruit and not loadedFruit then
+        if item.Type == "Blox Fruit" and canAutoEat and not loadedFruit then
             local curFruit = LocalPlayer.Data.DevilFruit.Value
-            local needsFruit = (curFruit == "") or not table.find(NAH.TableFruit.ListFruit, curFruit)
-            if needsFruit and table.find(NAH.TableFruit.ListFruit, item.Name) then
+            local needsFruit = (curFruit == "") or not table.find(tblFruit.ListFruit, curFruit)
+            if needsFruit and table.find(tblFruit.ListFruit, item.Name) then
                 getgenv().CurrentFarmTask = "Eat Fruit"
                 loadedFruit = true
                 local key = item.StorageKey or item.Name
@@ -1559,25 +1817,181 @@ function Kaitun.RefreshInventory(fetchInventoryFn)
 end
 
 -- [Stage2 K5062 / cid=359] Checks item/melee ownership and mastery from cache, ItemReplicationService, or DataSave.
+local MELEE_NAME_ALIASES = {
+    ["Black Leg"]      = { "Black Leg", "Dark Step" },
+    ["Electro"]        = { "Electro", "Electric" },
+    ["Fishman Karate"] = { "Fishman Karate", "Water Kung Fu" },
+    ["Dragon Claw"]    = { "Dragon Claw", "Dragon Breath" },
+}
+
+local MELEE_ITEM_IDS = {
+    ["Black Leg"]       = { 33 },
+    ["Electro"]         = { 45 },
+    ["Fishman Karate"]  = { 55, 1134 },
+    ["Dragon Claw"]     = { 68 },
+    ["Death Step"]      = { 111, 1184 },
+    ["Sharkman Karate"] = { 122 },
+    ["Electric Claw"]   = { 126 },
+    ["Dragon Talon"]    = { 127 },
+    ["Godhuman"]        = { 128 },
+    ["Sanguine Art"]    = { 15, 1108 },
+}
+
+local MELEE_ID_SETS = {}
+for styleName, ids in pairs(MELEE_ITEM_IDS) do
+    local s = {}
+    for _, id in ipairs(ids) do
+        s[id] = true
+    end
+    MELEE_ID_SETS[styleName] = s
+end
+local function _matchesItemAlias(candidate, itemName)
+    if not candidate then
+        return false
+    end
+    if candidate == itemName then
+        return true
+    end
+    local aliases = MELEE_NAME_ALIASES[itemName]
+    if aliases then
+        for _, a in ipairs(aliases) do
+            if candidate == a then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function Kaitun.CheckOwnedItem(itemName, cacheTbl, getCacheFn, resolveIdFn, readAttrFn, ItemReplication)
     cacheTbl = cacheTbl or (getCacheFn and getCacheFn()) or {}
     if cacheTbl[itemName] then
         return true, cacheTbl[itemName]
     end
 
+    local aliases = MELEE_NAME_ALIASES[itemName] or { itemName }
+    local bestMastery = (MLLV and MLLV[itemName]) or 0
+    local foundOwned = false
+
+    -- 1. Check live Backpack & Character tools (handles Dark Step / Water Kung Fu / Dragon Breath / Electric aliases)
+    local containers = { LocalPlayer and LocalPlayer:FindFirstChild("Backpack"), LocalPlayer and LocalPlayer.Character }
+    for _, container in ipairs(containers) do
+        if container then
+            for _, alias in ipairs(aliases) do
+                local tool = container:FindFirstChild(alias)
+                if tool and tool:IsA("Tool") then
+                    local mastery = tonumber(tool:GetAttribute("Mastery") or tool:GetAttribute("Level"))
+                    if not mastery then
+                        local lvObj = tool:FindFirstChild("Level") or tool:FindFirstChild("Mastery")
+                        mastery = (lvObj and tonumber(lvObj.Value)) or 0
+                    end
+                    foundOwned = true
+                    if mastery > bestMastery then
+                        bestMastery = mastery
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Check ItemReplicationService MASTERY & IS_OWNED directly (by ItemId and by StorageKey/DisplayName aliases)
     local itemId = resolveIdFn and resolveIdFn(itemName)
     if itemId and ItemReplication and readAttrFn then
         local mastery = tonumber(readAttrFn(ItemReplication.MASTERY, itemId)) or 0
         local isOwned = ItemReplication.IS_OWNED and (readAttrFn(ItemReplication.IS_OWNED, itemId) == true)
         if isOwned or mastery > 0 then
-            local tracked = (MLLV and MLLV[itemName]) or 1
-            return true, math.max(mastery, tracked)
+            foundOwned = true
+            if mastery > bestMastery then
+                bestMastery = mastery
+            end
+        end
+    end
+
+    pcall(function()
+        local svc, keys = _getItemReplication()
+        if not svc or not keys or not svc.GetItems then
+            return
+        end
+
+        local idSet = MELEE_ID_SETS[itemName] or {}
+
+        if keys.MASTERY then
+            for _, entry in ipairs(svc:GetItems(keys.MASTERY) or {}) do
+                local matched = idSet[entry.ItemId] == true
+                if not matched and RuntimeHelpers and RuntimeHelpers.ResolveItemConfig then
+                    local cfg = RuntimeHelpers.ResolveItemConfig(entry.ItemId)
+                    local sk = cfg and cfg.Index and (cfg.Index.StorageKey or cfg.Index["Storage Key"])
+                    local disp = cfg and cfg.Display and cfg.Display.Name
+                    if _matchesItemAlias(sk, itemName) or _matchesItemAlias(disp, itemName) then
+                        matched = true
+                    end
+                end
+                if matched then
+                    local m = tonumber(entry.Value) or 0
+                    if m > 0 then
+                        foundOwned = true
+                        if m > bestMastery then
+                            bestMastery = m
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    if RuntimeHelpers and RuntimeHelpers.ReadReplicatedInventory then
+        local okInv, invList = pcall(RuntimeHelpers.ReadReplicatedInventory, false)
+        if okInv and type(invList) == "table" then
+            for _, rec in ipairs(invList) do
+                if rec and (_matchesItemAlias(rec.Name, itemName) or _matchesItemAlias(rec.StorageKey, itemName) or _matchesItemAlias(rec.DisplayName, itemName)) then
+                    local mastery = tonumber(rec.Mastery or rec.Level) or 0
+                    foundOwned = true
+                    if mastery > bestMastery then
+                        bestMastery = mastery
+                    end
+                end
+            end
+        end
+    end
+
+    if foundOwned then
+        local saved = DataSave and DataSave.Melee and DataSave.Melee[itemName]
+        if saved and saved.Mas400 and bestMastery < 400 then
+            bestMastery = 400
+        end
+        return true, (bestMastery > 0 and bestMastery or nil)
+    end
+
+    -- 3. Live server ownership check via CommF_ (does NOT fabricate mastery=1 if real mastery is unknown)
+    if CommF then
+        if itemName == "Dragon Claw" then
+            local okDC, resDC = pcall(function()
+                return CommF:InvokeServer("BlackbeardReward", "DragonClaw", "1")
+            end)
+            if okDC and resDC == 1 then
+                local saved = DataSave and DataSave.Melee and DataSave.Melee[itemName]
+                local m = (bestMastery > 0 and bestMastery) or (saved and saved.Mas400 and 400) or nil
+                return true, m
+            end
+        else
+            local buyMap = browhat or Kaitun.MeleeBuyRemotes
+            local remoteName = buyMap and buyMap[itemName]
+            if type(remoteName) == "string" then
+                local okSrv, resSrv = pcall(function()
+                    return CommF:InvokeServer(remoteName, true)
+                end)
+                if okSrv and resSrv == 1 then
+                    local saved = DataSave and DataSave.Melee and DataSave.Melee[itemName]
+                    local m = (bestMastery > 0 and bestMastery) or (saved and saved.Mas400 and 400) or nil
+                    return true, m
+                end
+            end
         end
     end
 
     local saved = DataSave and DataSave.Melee and DataSave.Melee[itemName]
     if saved and saved.Owned then
-        local mastery = (MLLV and MLLV[itemName]) or (saved.Mas400 and 400 or 1)
+        local mastery = (bestMastery > 0 and bestMastery) or (saved.Mas400 and 400) or nil
         return true, mastery
     end
     return false, 0
@@ -1585,12 +1999,15 @@ end
 
 -- [Stage2 K5635 / cid=408] Collects CommF_ and event/raid remotes from ReplicatedStorage.
 function Kaitun.GetRemotes()
+    if _cachedRemotes and _cachedRemotes.CommF and _cachedRemotes.CommF.Parent then
+        return _cachedRemotes
+    end
     local modules = ReplicatedStorage:FindFirstChild("Modules")
     local net = modules and modules:FindFirstChild("Net") and require(modules.Net)
     local remotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
     local commF = remotesFolder and (remotesFolder:FindFirstChild("CommF_") or remotesFolder:FindFirstChild("CommF"))
 
-    return {
+    _cachedRemotes = {
         CommF = commF,
         RaidHint = net and net:RemoteFunction("RequestNextRaidHint"),
         MomentProgress = net and net:RemoteFunction("MomentProgress"),
@@ -1599,49 +2016,7 @@ function Kaitun.GetRemotes()
         BonusMomentsFunction = remotesFolder and remotesFolder:FindFirstChild("BonusMomentsRemoteFunction"),
         BonusMomentsEvent = remotesFolder and remotesFolder:FindFirstChild("BonusMomentsRemoteEvent"),
     }
-end
-
--- [Stage2 K982 / cid=451] Sends a JSON POST webhook via whichever executor HTTP API is available.
-function Kaitun.PostWebhook(url, payload)
-    local httpService = game:GetService("HttpService")
-    local reqFn = http_request or request or HttpPost or (syn and syn.request)
-    if not reqFn then
-        return
-    end
-    reqFn({
-        Url = url,
-        Method = "POST",
-        Headers = { ["Content-Type"] = "application/json" },
-        Body = httpService:JSONEncode(payload),
-    })
-end
-
--- [Stage2 K2675 / cid=172] Builds a Discord embed payload for runtime error reporting.
-function Kaitun.buglog(err)
-    if not err or err == "" then
-        return nil
-    end
-    local taskSummary = ("%s | %s | %s"):format(
-        tostring(getgenv().CurrentFarmTask or "none"),
-        tostring(getgenv().CurrentFarmTaskDoing or "none"),
-        tostring(getgenv().AutoItemTask or "none")
-    )
-    local okInfo, info = pcall(function()
-        return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
-    end)
-    local placeName = (okInfo and info and info.Name) or "Blox Fruits"
-    return {
-        embeds = {
-            {
-                title = "Bug Report",
-                fields = {
-                    { name = "Game", value = tostring(placeName), inline = false },
-                    { name = "Problems", value = tostring(err), inline = false },
-                    { name = "Main", value = taskSummary, inline = false },
-                },
-            },
-        },
-    }
+    return _cachedRemotes
 end
 
 -- ============================================================================
@@ -1673,7 +2048,8 @@ end
 
 -- [Stage2 K2691 / cid=174] Teleports onto a Sea/Island entrance pad until the player crosses into the target region.
 function Kaitun.GoTo(padName, padController)
-    local region = padController.Region(padName)
+    padController = padController or Kaitun.PortalSystem
+    local region = padController:Region(padName)
     local character = LocalPlayer.Character
     local hrp = character and character:FindFirstChild("HumanoidRootPart")
     if not region or not hrp or padController.Busy then
@@ -1683,7 +2059,10 @@ function Kaitun.GoTo(padName, padController)
         return true
     end
 
-    local padPos = padController.PadPos(padName)
+    local padPos = padController:PadPos(padName)
+    if not padPos then
+        return false
+    end
     local tries = 0
     while Kaitun.GetDistance(padPos) > 5 and tries < 3 and IsPlayerAlive() do
         tries += 1
@@ -1719,7 +2098,7 @@ function Kaitun.rqentrance(entranceName, entrancePositions, padController)
     end
 
     if padController and padController.Pads[entranceName] then
-        if not padController.GoTo(entranceName) then
+        if not Kaitun.GoTo(entranceName, padController) then
             return
         end
     end
@@ -1732,11 +2111,12 @@ function Kaitun.rqentrance(entranceName, entrancePositions, padController)
     end
 
     local targetPos = entrancePositions[entranceName]
+    local targetVec = (typeof(targetPos) == "CFrame" and targetPos.Position) or targetPos
     local tries = 0
     while Kaitun.GetDistance(targetPos) > 50 and tries < 3 do
         tries += 1
         pcall(function()
-            CommF:InvokeServer("requestEntrance", targetPos)
+            CommF:InvokeServer("requestEntrance", targetVec)
         end)
         task.wait(0.4)
     end
@@ -1751,6 +2131,9 @@ end
 
 -- [Stage2 K5679 / cid=411] Finds the closest usable island entrance gate to `targetPos`.
 function Kaitun.CheckNearestRequestIsland2(targetPos, entrancePositions)
+    if type(entrancePositions) ~= "table" then
+        return nil
+    end
     local targetY = (typeof(targetPos) == "CFrame" and targetPos.Position.Y)
         or (typeof(targetPos) == "Vector3" and targetPos.Y)
         or 0
@@ -1774,6 +2157,9 @@ end
 
 -- [Stage2 K2871 / cid=188] Checks whether crossing a region boundary or using a nearby island entrance shortens travel.
 function Kaitun.GetNearSpawn(targetPos, padController, entrancePositions)
+    padController = padController or Kaitun.PortalSystem
+    local currentMap = workspace:GetAttribute("MAP") or ("Sea" .. tostring(SeaIndex or 1))
+    entrancePositions = entrancePositions or (Kaitun.EntrancePositions and Kaitun.EntrancePositions[currentMap]) or {}
     while not IsPlayerAlive() do
         task.wait()
     end
@@ -1784,7 +2170,7 @@ function Kaitun.GetNearSpawn(targetPos, padController, entrancePositions)
     local vec = (typeof(targetPos) == "CFrame" and targetPos.Position) or targetPos
     local character = LocalPlayer.Character
     if padController and not padController.Busy and character and typeof(vec) == "Vector3" then
-        local regions = padController.Regions[workspace:GetAttribute("MAP")] or {}
+        local regions = padController.Regions[currentMap] or {}
         for _, region in ipairs(regions) do
             local charInside = region.Inside(character:GetPivot().Position)
             local destInside = region.Inside(vec)
@@ -1808,8 +2194,64 @@ end
 -- [Stage2 K4051 / cid=286] Resolves one or more mob names into a flat list of spawn CFrames.
 function Kaitun.TeleportSpawnMob(mobOrList, lookupSpawnFn)
     local out = {}
+    local refreshed = false
+
+    local function findLiveSpawn(name)
+        local origin = workspace:FindFirstChild("_WorldOrigin")
+        local spawnsFolder = origin and origin:FindFirstChild("EnemySpawns")
+        if spawnsFolder then
+            local sum = Vector3.zero
+            local count = 0
+            for _, spawnObj in ipairs(spawnsFolder:GetChildren()) do
+                local clean = Kaitun.RemoveLevelTitle(spawnObj.Name)
+                if clean == name or spawnObj.Name == name or string.find(clean, name, 1, true) then
+                    local okP, cf = pcall(function() return spawnObj:GetPivot() end)
+                    if okP and cf then
+                        sum += cf.Position
+                        count += 1
+                    end
+                end
+            end
+            if count > 0 then
+                local centerCF = CFrame.new(sum / count)
+                ScriptStorage.MobSpawns = ScriptStorage.MobSpawns or {}
+                ScriptStorage.MobSpawns[name] = centerCF
+                return centerCF
+            end
+        end
+        -- Fallback: check ReplicatedStorage or workspace.Enemies for unstreamed mob model
+        for _, container in ipairs({ workspace:FindFirstChild("Enemies"), ReplicatedStorage }) do
+            if container then
+                for _, child in ipairs(container:GetChildren()) do
+                    if child:IsA("Model") and (child.Name == name or Kaitun.RemoveLevelTitle(child.Name) == name) then
+                        local hrp = child:FindFirstChild("HumanoidRootPart")
+                        if hrp then
+                            return hrp.CFrame
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
     local function addFor(name)
-        local sp = lookupSpawnFn and lookupSpawnFn(name)
+        if not name then
+            return
+        end
+        local sp = (lookupSpawnFn and lookupSpawnFn(name))
+            or (ScriptStorage.MobSpawns and ScriptStorage.MobSpawns[name])
+        if not sp and not refreshed then
+            refreshed = true
+            ScriptStorage.MobSpawns = ScriptStorage.MobSpawns or {}
+            if RuntimeHelpers and RuntimeHelpers.LoadMobSpawns then
+                pcall(RuntimeHelpers.LoadMobSpawns, ScriptStorage.MobSpawns)
+            end
+            sp = ScriptStorage.MobSpawns[name]
+        end
+        if not sp then
+            sp = findLiveSpawn(name)
+        end
         if not sp then
             return
         end
@@ -1834,10 +2276,18 @@ end
 
 -- [Stage2 K1852 / cid=117] Queries Roblox public server list sorted ascending by player count for low-pop hopping.
 function Kaitun.hopserverlow(cursor)
-    local httpService = game:GetService("HttpService")
     local baseUrl = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100"
-    local url = (cursor and cursor ~= "") and (baseUrl .. "&cursor=" .. tostring(cursor)) or baseUrl
-    return httpService:JSONDecode(game:HttpGet(url))
+    local url = (type(cursor) == "string" and cursor ~= "") and (baseUrl .. "&cursor=" .. cursor) or baseUrl
+    local ok, body = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if not ok or type(body) ~= "string" or body == "" then
+        return { data = {} }
+    end
+    local decOk, decoded = pcall(function()
+        return HttpService:JSONDecode(body)
+    end)
+    return (decOk and type(decoded) == "table") and decoded or { data = {} }
 end
 
 
@@ -1851,9 +2301,13 @@ end
 -- [Stage2 K883 / cid=442] Main tween/teleport engine with Submerged Island handling, vertical climb, and anti-rubberband pause.
 local tpState = { Target = Vector3.zero, LastTeleportAt = 0 }
 local isLeavingSubmerged = false
+local isEnteringSubmerged = false
 
 function Kaitun.TP1(targetCFrame, speed, shouldContinueFn, isSea3, ensureNoclipSetupFn)
-    shouldContinueFn = shouldContinueFn or function() return true end
+    shouldContinueFn = shouldContinueFn or _alwaysTrue
+    if isSea3 == nil then
+        isSea3 = (SeaIndex == 3) or (workspace:GetAttribute("MAP") == "Sea3")
+    end
     if typeof(targetCFrame) ~= "CFrame" then
         targetCFrame = CFrame.new(targetCFrame.X, targetCFrame.Y, targetCFrame.Z)
     end
@@ -1861,10 +2315,8 @@ function Kaitun.TP1(targetCFrame, speed, shouldContinueFn, isSea3, ensureNoclipS
         return
     end
 
-    local TweenService = game:GetService("TweenService")
-    local RunService = game:GetService("RunService")
     local submergedCenter = CFrame.new(10439, -1962, 9697)
-    local tweenSpeed = 180
+    local tweenSpeed = (type(speed) == "number" and speed > 0) and speed or 180
     local startTime = tick()
     local lastPauseAt = tick()
     local activeTween = nil
@@ -1918,7 +2370,7 @@ function Kaitun.TP1(targetCFrame, speed, shouldContinueFn, isSea3, ensureNoclipS
                 ReplicatedStorage.Modules.Net["RF/SubmarineTransportation"]:InvokeServer("LeaveAbnormally")
             end)
             task.wait(1.5)
-            local mapSubmerged = workspace.Map:FindFirstChild("Submerged Island")
+            local mapSubmerged = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Submerged Island")
             local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             local exited = (not mapSubmerged) or (hrp and hrp.Position.Y > -500)
         until exited or not IsPlayerAlive()
@@ -1927,26 +2379,50 @@ function Kaitun.TP1(targetCFrame, speed, shouldContinueFn, isSea3, ensureNoclipS
     end
 
     local function enterSubmergedIsland()
-        if workspace.Map:FindFirstChild("Submerged Island") then
+        local curHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Submerged Island") and curHrp and curHrp.Position.Y < -1000 then
             return
         end
-        if not workspace.NPCs:FindFirstChild("Submarine Worker") then
-            if activeTween then
-                activeTween:Cancel()
-                activeTween = nil
-            end
-            Kaitun.TP1(CFrame.new(-16270, 25, 1374), speed, shouldContinueFn, isSea3, ensureNoclipSetupFn)
+        if isEnteringSubmerged then
+            return
         end
-        if workspace.NPCs:FindFirstChild("Submarine Worker") then
-            if activeTween then
-                activeTween:Cancel()
-                activeTween = nil
+        isEnteringSubmerged = true
+        if activeTween then
+            pcall(function() activeTween:Cancel() end)
+            activeTween = nil
+        end
+
+        local tikiWorkerCF = CFrame.new(-16270, 25, 1374)
+        local npcsFolder = workspace:FindFirstChild("NPCs")
+        local worker = npcsFolder and npcsFolder:FindFirstChild("Submarine Worker")
+        if worker then
+            if worker:FindFirstChild("HumanoidRootPart") then
+                tikiWorkerCF = worker.HumanoidRootPart.CFrame
+            elseif worker:FindFirstChild("Head") then
+                tikiWorkerCF = worker.Head.CFrame
+            elseif worker:IsA("Model") then
+                tikiWorkerCF = worker:GetPivot() or tikiWorkerCF
             end
+        end
+
+        if Kaitun.GetDistance(tikiWorkerCF) > 25 then
+            Kaitun.TP1(tikiWorkerCF, speed, shouldContinueFn, false, ensureNoclipSetupFn)
+        end
+
+        if IsPlayerAlive() and Kaitun.GetDistance(tikiWorkerCF) <= 60 then
+            local tries = 0
             repeat
-                ReplicatedStorage.Modules.Net["RF/SubmarineWorkerSpeak"]:InvokeServer("TravelToSubmergedIsland")
-                task.wait(2)
-            until workspace.Map:FindFirstChild("Submerged Island") or not IsPlayerAlive()
+                tries += 1
+                pcall(function()
+                    ReplicatedStorage.Modules.Net["RF/SubmarineWorkerSpeak"]:InvokeServer("TravelToSubmergedIsland")
+                end)
+                task.wait(1.5)
+                local h = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                local entered = (workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Submerged Island")) ~= nil and h ~= nil and h.Position.Y < -1000
+            until entered or not IsPlayerAlive() or tries >= 10
         end
+        isEnteringSubmerged = false
+        task.wait(0.5)
     end
 
     -- Check long-distance entrance shortcut (> 1000 studs)
@@ -1956,11 +2432,46 @@ function Kaitun.TP1(targetCFrame, speed, shouldContinueFn, isSea3, ensureNoclipS
     if not hrp or not humanoid or humanoid.Health <= 0 then
         return
     end
-    if Kaitun.GetDistance(targetCFrame) > 1000 then
-        local nearSpawn = GetNearSpawn(targetCFrame)
-        SSS(nearSpawn, speed)
-        task.wait()
+
+    -- Sea 3 Submerged Island transition BEFORE SSS / underwater tween
+    if isSea3 and not isLeavingSubmerged and not isEnteringSubmerged then
+        local targetInSubmerged = (targetCFrame.Position.Y < -1000) or (Kaitun.GetDistance(targetCFrame, submergedCenter) <= 5000)
+        local hasSubmergedMap = (workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Submerged Island")) ~= nil
+        local playerInSubmerged = hasSubmergedMap and (hrp.Position.Y < -1000 or Kaitun.GetDistance(character, submergedCenter) <= 5000)
+        if targetInSubmerged and not playerInSubmerged then
+            enterSubmergedIsland()
+            character = LocalPlayer.Character
+            hrp = character and character:FindFirstChild("HumanoidRootPart")
+            humanoid = character and character:FindFirstChild("Humanoid")
+            if not hrp or not humanoid or humanoid.Health <= 0 then
+                return
+            end
+        elseif (not targetInSubmerged) and playerInSubmerged then
+            leaveSubmergedIsland()
+            character = LocalPlayer.Character
+            hrp = character and character:FindFirstChild("HumanoidRootPart")
+            humanoid = character and character:FindFirstChild("Humanoid")
+            if not hrp or not humanoid or humanoid.Health <= 0 then
+                return
+            end
+        end
     end
+    if Kaitun.GetDistance(targetCFrame) > 1000 then
+        local nearSpawn = GetNearSpawn and GetNearSpawn(targetCFrame)
+        if nearSpawn then
+            SSS(nearSpawn, false, SeaIndex == 3, SeaIndex == 2)
+            task.wait()
+        end
+        character = LocalPlayer.Character
+        hrp = character and character:FindFirstChild("HumanoidRootPart")
+        humanoid = character and character:FindFirstChild("Humanoid")
+        if not hrp or not humanoid or humanoid.Health <= 0 then
+            return
+        end
+    end
+
+    local initialHorizDist = q1(targetCFrame.Position, hrp.Position)
+    local maxDuration = math.max(90, (initialHorizDist / tweenSpeed) + 30)
 
     if humanoid.Sit then
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -2054,17 +2565,17 @@ function Kaitun.TP1(targetCFrame, speed, shouldContinueFn, isSea3, ensureNoclipS
         end
 
         -- Sea 3 Submerged Island enter/leave check
-        if isSea3 and not isLeavingSubmerged then
-            local targetInSubmerged = Kaitun.GetDistance(targetCFrame, submergedCenter) <= 5000
+        if isSea3 and not isLeavingSubmerged and not isEnteringSubmerged then
+            local targetInSubmerged = (targetCFrame.Position.Y < -1000) or (Kaitun.GetDistance(targetCFrame, submergedCenter) <= 5000)
             local curChar = LocalPlayer.Character
             local curHrp = curChar and curChar:FindFirstChild("HumanoidRootPart")
-            local hasSubmergedMap = workspace.Map:FindFirstChild("Submerged Island") ~= nil
+            local hasSubmergedMap = (workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Submerged Island")) ~= nil
             local playerInSubmerged = hasSubmergedMap and curHrp
                 and (curHrp.Position.Y < -1000 or Kaitun.GetDistance(curChar, submergedCenter) <= 5000)
 
-            if targetInSubmerged then
+            if targetInSubmerged and not playerInSubmerged then
                 enterSubmergedIsland()
-            elseif playerInSubmerged then
+            elseif (not targetInSubmerged) and playerInSubmerged then
                 leaveSubmergedIsland()
             end
         end
@@ -2113,7 +2624,7 @@ function Kaitun.TP1(targetCFrame, speed, shouldContinueFn, isSea3, ensureNoclipS
             cleanup()
             return
         end
-        if tick() - startTime >= 60 then
+        if tick() - startTime >= maxDuration then
             cleanup()
             return
         end
@@ -2131,17 +2642,23 @@ function Kaitun.BuyMelee(meleeName, currentSea, isSea1, findChargedCloudFn, atta
     -- Standard fighting styles (non-Electro)
     if meleeName ~= "Electro" then
         if Kaitun.GetDistance(npcPos) > 10 then
+            local tries = 0
             repeat
-                wait(1)
+                tries += 1
+                task.wait(0.5)
                 Kaitun.TP1(npcPos)
-            until Kaitun.GetDistance(npcPos) < 10
-            task.wait(1)
+            until Kaitun.GetDistance(npcPos) < 10 or not IsPlayerAlive() or tries >= 5
+            if not IsPlayerAlive() or Kaitun.GetDistance(npcPos) > 25 then
+                return
+            end
+            task.wait(0.5)
         end
         if meleeName == "Dragon Claw" then
             CommF:InvokeServer("BlackbeardReward", "DragonClaw", "2")
             return
         end
-        local buyAction = browhat[meleeName]
+        local buyMap = browhat or Kaitun.MeleeBuyRemotes
+        local buyAction = buyMap and buyMap[meleeName]
         if type(buyAction) == "function" then
             buyAction()
         elseif type(buyAction) == "string" then
@@ -2200,6 +2717,34 @@ function Kaitun.BuyMelee(meleeName, currentSea, isSea1, findChargedCloudFn, atta
     end
 
     -- Farm Lightning Bolt from Charged Cloud on Skyland if not yet obtained
+    if not findChargedCloudFn then
+        findChargedCloudFn = function()
+            local enemies = workspace:FindFirstChild("Enemies")
+            if not enemies then return nil end
+            for _, m in ipairs(enemies:GetChildren()) do
+                if m.Name:find("Charged Cloud") or m.Name:find("Storm Cloud") then
+                    local h = m:FindFirstChildOfClass("Humanoid")
+                    if h and h.Health > 0 then
+                        return m
+                    end
+                end
+            end
+            return nil
+        end
+    end
+    if not attackChargedCloudFn then
+        attackChargedCloudFn = function(cloud)
+            if not cloud then return end
+            local part = cloud:FindFirstChild("HumanoidRootPart") or cloud.PrimaryPart or cloud:FindFirstChildWhichIsA("BasePart")
+            if part then
+                Kaitun.TP1(part.CFrame * CFrame.new(0, 15, 0))
+                pcall(Kaitun.EquipWeapon)
+                if FastAttack and FastAttack.attack then
+                    pcall(FastAttack.attack, FastAttack)
+                end
+            end
+        end
+    end
     if not HasLightningBolt() and (questState == 0 or questState == 1) then
         Notify("Electro: Cần farm Lightning Bolt từ storm cloud trên Skyland")
         SetMeleeWait("Farming Lightning Bolt for Electro quest")
@@ -2267,10 +2812,49 @@ function Kaitun.AutoMeleeMasteryCheck(isSea1, onNeedGodhumanMaterialsFn)
     getgenv().FragmentNeeded = false
     local currentMap = workspace:GetAttribute("MAP")
 
+    -- If Godhuman is already owned, all prerequisite fighting styles already met 400 mastery; never downgrade back to them
+    local godOwned, godMastery = Kaitun.CheckOwnedItem("Godhuman")
+    if godOwned then
+        GotMelee["Godhuman"] = true
+        if godMastery and godMastery > 0 and (not MLLV["Godhuman"] or MLLV["Godhuman"] < godMastery) then
+            MLLV["Godhuman"] = godMastery
+        end
+        for _, prereq in ipairs(AllMelees) do
+            if prereq ~= "Godhuman" then
+                GotMelee[prereq] = true
+                if not MLLV[prereq] or MLLV[prereq] < 400 then
+                    MLLV[prereq] = 400
+                end
+            end
+        end
+    end
+
+    local function hasMeleeInHand(styleName)
+        local aliases = MELEE_NAME_ALIASES[styleName] or { styleName }
+        for _, a in ipairs(aliases) do
+            if CheckBackPack and CheckBackPack(a) then
+                return true
+            end
+        end
+        return false
+    end
+
+    -- Always equip Godhuman in Sea 3 if already owned and currently holding an older melee (e.g. Dark Step / Dragon Talon)
+    if godOwned and currentMap == "Sea3" and not hasMeleeInHand("Godhuman") and not hasMeleeInHand("Sanguine Art") then
+        SetMeleeWait("Equipping Godhuman")
+        if IsPlayerAlive() then
+            Kaitun.BuyMelee("Godhuman", currentMap, isSea1)
+        end
+        return
+    end
+
     for _, meleeName in pairs(AllMelees) do
+        if godOwned and meleeName ~= "Godhuman" then
+            continue
+        end
         local saved = DataSave and DataSave.Melee and DataSave.Melee[meleeName]
         local owned, mastery = Kaitun.CheckOwnedItem(meleeName)
-        if meleeName == "Electro" then
+        if meleeName == "Electro" and getgenv and getgenv().KAITUN_DEBUG then
             print(string.format(
                 "[DEBUG ELECTRO] AutoMeleeMasteryCheck: Owned=%s | Mastery=%s | GotMelee=%s",
                 tostring(owned), tostring(mastery), tostring(GotMelee[meleeName])
@@ -2337,7 +2921,7 @@ function Kaitun.AutoMeleeMasteryCheck(isSea1, onNeedGodhumanMaterialsFn)
                 end
             end
 
-            local canTrip = (meleeName ~= "Electro") or ElectroTripReady()
+            local canTrip = (meleeName ~= "Electro") or ElectroTripReady(isSea1)
             if canTrip and MeleeReqs[meleeName] and MeleeReqs[meleeName]() then
                 local availableHere = (meleeName == "Electro" and not isSea1)
                     or (NPCsMelee[meleeName] and NPCsMelee[meleeName][currentMap])
@@ -2364,11 +2948,11 @@ function Kaitun.AutoMeleeMasteryCheck(isSea1, onNeedGodhumanMaterialsFn)
             local curMastery = MLLV[meleeName]
             if not skipSea1Cap and curMastery and curMastery < data.NextLevelRequirement then
                 SetMeleeWait(("Waiting %s Reaching %s Mastery"):format(meleeName, tostring(data.NextLevelRequirement)))
-                if CheckBackPack(meleeName) then
+                if hasMeleeInHand(meleeName) then
                     return
                 end
                 task.wait(3)
-                if not IsPlayerAlive() or CheckBackPack(meleeName) then
+                if not IsPlayerAlive() or hasMeleeInHand(meleeName) then
                     return
                 end
                 Kaitun.BuyMelee(meleeName, currentMap, isSea1)
@@ -2640,11 +3224,13 @@ function Kaitun.Electro(doQuest)
     if CheckOwnedItem("Electro") then
         isOwned = type(GotMelee) == "table" and GotMelee["Electro"] ~= false
     end
-    print(string.format("[DEBUG ELECTRO] MeleeReqs: isOwned=%s | DoQuest=%s", tostring(isOwned), tostring(doQuest)))
-    if isOwned then
-        return not doQuest
+    if getgenv and getgenv().KAITUN_DEBUG then
+        print(string.format("[DEBUG ELECTRO] MeleeReqs: isOwned=%s | DoQuest=%s", tostring(isOwned), tostring(doQuest)))
     end
-    return false
+    if doQuest then
+        return not isOwned
+    end
+    return true
 end
 
 function Kaitun.Dragon_Claw()
@@ -2740,12 +3326,19 @@ end
 -- ============================================================================
 
 -- QuestsCFrame.__index metamethod: looks up quest NPC CFrame in GuideModule.Data.NPCList
+local _guideModuleFailed = false
 function Kaitun.QuestsCFrameIndex(_, key)
     local guide = GuideModule
-    if not guide then
+    if not guide and not _guideModuleFailed then
         local mod = ReplicatedStorage:FindFirstChild("GuideModule")
         if mod then
-            guide = require(mod)
+            local okG, resG = pcall(require, mod)
+            if okG and type(resG) == "table" then
+                GuideModule = resG
+                guide = resG
+            else
+                _guideModuleFailed = true
+            end
         end
     end
     if not guide or not guide.Data or not guide.Data.NPCList then
@@ -2812,8 +3405,14 @@ end
 Kaitun.q1 = Kaitun.HorizontalDistance
 
 function Kaitun.RemoveLevelTitle(name)
-    local cleaned = tostring(name):gsub(" %pLv. %d+%p", ""):gsub(" %pRaid Boss%p", "")
-    return tostring(cleaned:gsub(" %pBoss%p", ""))
+    local cleaned = tostring(name)
+        :gsub("%s*%[Lv%.?%s*%d+%]%s*", "")
+        :gsub(" %pLv. %d+%p", "")
+        :gsub(" %pRaid Boss%p", "")
+        :gsub(" %pBoss%p", "")
+        :gsub("^%s+", "")
+        :gsub("%s+$", "")
+    return cleaned
 end
 
 function Kaitun.IfTableHaveIndex(tbl)
@@ -3110,8 +3709,12 @@ function Kaitun.InsideGhostShip(pos)
 end
 
 function Kaitun.Region(portalSystem, padName)
-    local currentSea = workspace:GetAttribute("CurrentSea")
-    local list = portalSystem.Regions[currentSea] or {}
+    if type(portalSystem) == "string" then
+        padName = portalSystem
+        portalSystem = Kaitun.PortalSystem
+    end
+    local currentSea = workspace:GetAttribute("MAP") or workspace:GetAttribute("CurrentSea") or ("Sea" .. tostring(SeaIndex or 1))
+    local list = (portalSystem and portalSystem.Regions and portalSystem.Regions[currentSea]) or {}
     for _, region in ipairs(list) do
         if region.Enter == padName or region.Exit == padName then
             return region
@@ -3121,7 +3724,14 @@ function Kaitun.Region(portalSystem, padName)
 end
 
 function Kaitun.PadPos(portalSystem, padName)
-    local padInfo = portalSystem.Pads[padName]
+    if type(portalSystem) == "string" then
+        padName = portalSystem
+        portalSystem = Kaitun.PortalSystem
+    end
+    local padInfo = portalSystem and portalSystem.Pads and portalSystem.Pads[padName]
+    if not padInfo then
+        return nil
+    end
     local node = workspace:FindFirstChild("Map")
     for _, partName in ipairs(padInfo.path) do
         if node then
@@ -3179,13 +3789,20 @@ function Kaitun.BuildSpawnLocationsByRegion(worldOrigin, initialRadiusDivisor)
         end
     end
 
+    local bindListeners = (Kaitun._spawnListenerOrigin ~= origin)
+    if bindListeners then
+        Kaitun._spawnListenerOrigin = origin
+    end
+
     local playerSpawns = origin:FindFirstChild("PlayerSpawns")
     if playerSpawns then
         for _, folder in pairs(playerSpawns:GetChildren()) do
             for _, model in pairs(folder:GetChildren()) do
                 addSpawn(model)
             end
-            folder.ChildAdded:Connect(addSpawn)
+            if bindListeners then
+                folder.ChildAdded:Connect(addSpawn)
+            end
         end
     end
 
@@ -3194,10 +3811,12 @@ function Kaitun.BuildSpawnLocationsByRegion(worldOrigin, initialRadiusDivisor)
         for _, region in pairs(locations:GetChildren()) do
             addRegion(region, false, divisor)
         end
-        locations.ChildAdded:Connect(function(region)
-            task.wait(3)
-            addRegion(region, true, 2)
-        end)
+        if bindListeners then
+            locations.ChildAdded:Connect(function(region)
+                task.wait(3)
+                addRegion(region, true, 2)
+            end)
+        end
     end
 
     Kaitun.SpawnLocationsByRegion = byRegion
@@ -3307,14 +3926,19 @@ function Kaitun.SSS(targetCF, forceAllow, isSea3, isSea2, locationSpawns)
 
     -- Gather candidate island spawn points and pick closest to targetCF
     locationSpawns = locationSpawns or Kaitun.SpawnLocationsByRegion
+    if not locationSpawns or not next(locationSpawns) then
+        locationSpawns = Kaitun.BuildSpawnLocationsByRegion()
+    end
     local candidates = {}
+    local seenNames = {}
     local locations = workspace._WorldOrigin and workspace._WorldOrigin:FindFirstChild("Locations")
     if locations and locationSpawns then
         for _, loc in next, locations:GetChildren() do
             local spawns = locationSpawns[loc.Name]
             if spawns then
                 for _, entry in pairs(spawns) do
-                    if not table.find(candidates, entry[1]) then
+                    if not seenNames[entry[1]] then
+                        seenNames[entry[1]] = true
                         table.insert(candidates, entry[2])
                     end
                 end
@@ -3341,23 +3965,48 @@ function Kaitun.SSS(targetCF, forceAllow, isSea3, isSea2, locationSpawns)
 
     _sssBusy = true
     _sssLastAt = tick()
+    _sssCooldownActive = true
     local char = LocalPlayer.Character
     local lastSpawn = char and char:FindFirstChild("LastSpawnPoint")
     if lastSpawn then
-        lastSpawn.Disabled = true
+        pcall(function() lastSpawn.Disabled = true end)
     end
 
-    local tpPoint = Kaitun.GetTPLocation(bestSpawn, locationSpawns)
+    local tpPoint, enemyRegion = Kaitun.GetTPLocation(bestSpawn, locationSpawns)
     if not tpPoint then
         _sssBusy = false
         if lastSpawn then
-            lastSpawn.Disabled = false
+            pcall(function() lastSpawn.Disabled = false end)
         end
         return
     end
 
-    task.wait(0.15)
-    _sssCooldownActive = false
+    if enemyRegion then
+        pcall(function()
+            local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+            local locRemote = remotes and remotes:FindFirstChild("Location")
+            if locRemote then
+                locRemote:FireServer(enemyRegion)
+            end
+        end)
+    end
+
+    pcall(function()
+        CommF:InvokeServer("SetLastSpawnPoint", tpPoint)
+    end)
+
+    task.wait(0.2)
+    local dataFolder = LocalPlayer:FindFirstChild("Data")
+    local lastSpawnVal = dataFolder and dataFolder:FindFirstChild("LastSpawnPoint")
+    if not lastSpawnVal or tostring(lastSpawnVal.Value) ~= tostring(tpPoint) then
+        -- Server did not accept SetLastSpawnPoint; abort reset so TP1 tweens normally instead of respawning at old island
+        _sssBusy = false
+        if lastSpawn then
+            pcall(function() lastSpawn.Disabled = false end)
+        end
+        return false
+    end
+
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if hum then
         hum.Health = 0
@@ -3370,14 +4019,14 @@ function Kaitun.SSS(targetCF, forceAllow, isSea3, isSea2, locationSpawns)
 
     local started = tick()
     while (tick() - started) < 8 do
-        if Kaitun.IsPlayerAlive() then
+        if LocalPlayer.Character ~= char and Kaitun.IsPlayerAlive() then
             break
         end
         task.wait(0.2)
     end
     _sssBusy = false
     if lastSpawn then
-        lastSpawn.Disabled = false
+        pcall(function() lastSpawn.Disabled = false end)
     end
     return true
 end
@@ -3407,29 +4056,6 @@ function Kaitun.HopServer(maxPlayers)
     end)
     task.wait(math.random(5, 15))
     return Kaitun.hopserverlow(maxPlayers or 11)
-end
-
--- Event Tracker Loops (Mirage & Full Moon -> novatrackstart.org)
-function Kaitun.StartMirageLoop(reportEvent, endpoints, isSea3)
-    local map = workspace:FindFirstChild("Map")
-    if map then
-        for _, child in pairs(map:GetChildren()) do
-            if string.find(child.Name, "MysticIsland") or string.find(child.Name, "Mirage") then
-                reportEvent(endpoints.Mirage, "Mirage")
-            end
-        end
-        if isSea3 then
-            map.ChildAdded:Connect(function(child)
-                if string.find(child.Name, "MysticIsland") or string.find(child.Name, "Mirage") then
-                    reportEvent(endpoints.Mirage, "Mirage")
-                end
-            end)
-        end
-    end
-end
-
-function Kaitun.StartMoonLoop(onMoonChange)
-    Lighting:GetPropertyChangedSignal("Sky"):Connect(onMoonChange)
 end
 
 function Kaitun.ClearSpinnerLocks()
@@ -3660,6 +4286,8 @@ Kaitun.FakeGuideModule = {
 
 -- Verified Quest Giver CFrames by level bracket (Sea 1 / Sea 2 / Sea 3)
 Kaitun.CFrameQuest = {
+    [0]    = CFrame.new(1059.37195, 15.4495068, 1550.4231),
+    [1]    = CFrame.new(1059.37195, 15.4495068, 1550.4231),
     [10]   = CFrame.new(-1679.76318, 48.7400055, 175.640015),
     [15]   = CFrame.new(-1679.76318, 48.7400055, 175.640015),
     [20]   = CFrame.new(-1679.76318, 48.7400055, 175.640015),
@@ -3802,6 +4430,7 @@ Kaitun.MeleeBuyRemotes = {
     ["Dragon Talon"] = "BuyDragonTalon",
     ["Godhuman"] = "BuyGodhuman",
     ["Electric Claw"] = "BuyElectricClaw",
+    ["Sanguine Art"] = "BuySanguineArt",
 }
 
 Kaitun.AllBosses = {
@@ -3834,26 +4463,26 @@ Kaitun.TaskPriorities = {
     ["Collecting Fruit"] = 13,
 }
 
-Kaitun.EventEndpoints = {
-    ["Dough King"]          = "https://novatrackstart.org/api/e/dough-king",
-    ["Soul Reaper"]         = "https://novatrackstart.org/api/e/soul-reaper",
-    ["rip_indra"]           = "https://novatrackstart.org/api/e/rip-indra",
-    ["rip_indra True Form"] = "https://novatrackstart.org/api/e/rip-indra",
-    ["Darkbeard"]           = "https://novatrackstart.org/api/e/darkbeard",
-    ["Cake Queen"]          = "https://novatrackstart.org/api/e/cake-prince",
-    ["Cake Prince"]         = "https://novatrackstart.org/api/e/cake-prince",
-    ["Full Moon"]           = "https://novatrackstart.org/api/e/moon",
-    ["Mirage"]              = "https://novatrackstart.org/api/e/mirage",
-    ["Raid Castle"]         = "https://novatrackstart.org/api/e/pirate-raid",
-    ["Pirate Raid"]         = "https://novatrackstart.org/api/e/pirate-raid",
-    ["Elite Hunter"]        = "https://novatrackstart.org/api/e/elite",
-    ["Elite"]               = "https://novatrackstart.org/api/e/elite",
-    ["Shizu"]               = "https://novatrackstart.org/api/e/ttk",
-    ["Oroshi"]              = "https://novatrackstart.org/api/e/ttk",
-    ["Saishi"]              = "https://novatrackstart.org/api/e/ttk",
-    ["Snow White"]          = "https://novatrackstart.org/api/e/color-haki",
-    ["Pure Red"]            = "https://novatrackstart.org/api/e/color-haki",
-    ["Winter Sky"]          = "https://novatrackstart.org/api/e/color-haki",
+Kaitun.EntrancePositions = {
+    Sea1 = {
+        ["Whirl Pool"]      = Vector3.new(61163.8515625, 11.6800079, 1819.7841796875),
+        ["Whirl Pool Exit"] = Vector3.new(3864.68799, 6.73699951, -1926.21399),
+        ["Sky Area 1"]      = Vector3.new(-4607.82275, 872.54248, -1667.55688),
+        ["Sky Area 2"]      = Vector3.new(-6023.57666, 5637.1, 2203.30835),
+    },
+    Sea2 = {
+        ["Ghost Ship"]          = Vector3.new(923.21252441406, 126.9760055542, 32852.83203125),
+        ["Ghost Ship Entrance"] = Vector3.new(-6508.5581054688, 89.034996032715, -132.83953857422),
+        ["Swan's room"]         = Vector3.new(-286.985962, 306.13739, 597.75),
+        ["Mansion"]             = Vector3.new(2284.912109375, 15.152046203613, 905.48291015625),
+    },
+    Sea3 = {
+        ["Castle on the sea"] = Vector3.new(-5075.50927734375, 314.5155029296875, -3150.0224609375),
+        ["Mansion"]           = Vector3.new(-12548.998046875, 337.19, -7603.1865234375),
+        ["Hydra Island"]      = Vector3.new(5749.7861328125, 611.9736938476562, -276.2497863769531),
+        ["Temple Of Time"]    = Vector3.new(28286.35546875, 14896.5341796875, 102.625),
+        ["Green Tree"]        = Vector3.new(3028.84082, 2281.20264, -7325.2),
+    },
 }
 
 Kaitun.PortalSystem = {
@@ -4082,16 +4711,22 @@ Kaitun.SecretQuest = {
 
 local BloxFruitsGameplay = {}
 
--- [Factory #45] Main task dispatcher: melee mastery, Valkyrie Helm (rip_indra), Raid, Special Boss, AutoL, task queue + Discord error webhook
+-- [Factory #45] Main task dispatcher: melee mastery, Valkyrie Helm (rip_indra), Raid, Special Boss, AutoL, task queue
 BloxFruitsGameplay.MainFarmLoop = function(_, captures)
+    local runId = _kaitunRunId
+    local lastMeleeCheckAt = 0
     return function()
-        while task.wait() do
+        while _isCurrentRun(runId) and task.wait() do
             local ok, err = pcall(function()
-                AutoMeleeMasteryCheck()
+                local now = tick()
+                if (now - lastMeleeCheckAt) >= 3 then
+                    lastMeleeCheckAt = now
+                    AutoMeleeMasteryCheck()
+                end
                 if getgenv().MeleeTask then
                     getgenv().CurrentFarmTask = getgenv().MeleeTask
                     AutoMeleeFunc()
-                elseif FuncRequirements["Find Valkyrie Helm"]() and Bosses["rip_indra True Form"] then
+                elseif FuncRequirements["Find Valkyrie Helm"] and FuncRequirements["Find Valkyrie Helm"](SeaIndex == 3) and Bosses["rip_indra True Form"] then
                     getgenv().CurrentFarmTask = "Find Valkyrie Helm"
                     if Bosses["rip_indra True Form"] then
                         KillNigga(Bosses["rip_indra True Form"])
@@ -4118,33 +4753,29 @@ BloxFruitsGameplay.MainFarmLoop = function(_, captures)
             end)
             if not ok then
                 print("function error: " .. tostring(err))
-                pcall(function()
-                    local payload = buglog(err)
-                    if payload then
-                        PostWebhook(
-                            "https://discord.com/api/webhooks/1512307962000179284/vPcu_ZFCHNGjPhEZvcVh58zsLMRjG6La_0cu_3U35x98bJ0wP_iIXrqA8OawOpKdUBdB",
-                            payload
-                        )
-                    end
-                end)
             end
         end
     end
 end
 
--- [Factory #3] Polls FuncRequirements[taskName]() every 0.15s and pushes ready tasks to farm queue
+-- [Factory #3] Polls FuncRequirements[taskName]() every 1.5s and pushes ready tasks to farm queue
 BloxFruitsGameplay.QueuePusher = function(_, state)
+    local runId = _kaitunRunId
     return function()
-        while task.wait(0.15) do
+        while _isCurrentRun(runId) and task.wait(1.5) do
             local ok, err = pcall(function()
                 for _, name in pairs(AllFuncs) do
                     if StateAdded[name] then
                         continue
                     end
-                    local ready = FuncRequirements[name]()
+                    local reqFn = FuncRequirements and FuncRequirements[name]
+                    if type(reqFn) ~= "function" then
+                        continue
+                    end
+                    local ready = reqFn()
                     if ready then
                         print(("push %s to queue"):format(name))
-                        state[2]:put(name, state[1][name])
+                        state[2]:put(name, state[1][name] or 1)
                         StateAdded[name] = true
                     end
                 end
@@ -4157,18 +4788,19 @@ BloxFruitsGameplay.QueuePusher = function(_, state)
     end
 end
 
--- [Factory #6] Polls Bosses / BossReqs every 0.15s to select active HaveBoss
+-- [Factory #6] Polls Bosses / BossReqs every 0.5s to select active HaveBoss
 BloxFruitsGameplay.BossChecker = function()
+    local runId = _kaitunRunId
     return function()
-        while task.wait(0.15) do
+        while _isCurrentRun(runId) and task.wait(0.5) do
             local ok, err = pcall(function()
                 HaveBoss = HaveBoss
-                    and (BossReqs[HaveBoss.Name] or function() return true end)()
+                    and (BossReqs[HaveBoss.Name] or _alwaysTrue)()
                     and Bosses[HaveBoss.Name]
                     and HaveBoss or nil
                 if not HaveBoss then
                     for _, bossName in ipairs(AllBosses) do
-                        local requirement = BossReqs[bossName] or function() return true end
+                        local requirement = BossReqs[bossName] or _alwaysTrue
                         if Bosses[bossName] and requirement() then
                             print("push boss: ", bossName)
                             HaveBoss = Bosses[bossName]
@@ -4226,8 +4858,9 @@ end
 
 -- [Factory #50] Every 1s checks if another player is within NAH.HopNearDistance and hops low server
 BloxFruitsGameplay.HopNearCheck = function()
+    local runId = _kaitunRunId
     return function()
-        while task.wait(1) do
+        while _isCurrentRun(runId) and task.wait(1) do
             if NAH.HopNear or NAH.HopPlayerNearby or getgenv().HopNear then
                 if Kaitun.IsPlayerAlive() and Kaitun.DistancePlayer(NAH.HopNearDistance or 150) then
                     Kaitun.Notify("Hop Near: Player detected -> Hopping")
@@ -4241,19 +4874,21 @@ end
 
 -- [Factory #30] Monitors HumanoidRootPart.Position and calls HopServer() if idle >= 350s
 BloxFruitsGameplay.AntiAFKHop = function()
+    local runId = _kaitunRunId
     return function()
-        while task.wait(1) do
+        while _isCurrentRun(runId) and task.wait(1) do
             local hrp = Players.LocalPlayer.Character and Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if hrp then
                 OldPosition = hrp.Position
                 local started = tick()
                 repeat
-                    task.wait()
-                until tick() - started >= 350
+                    task.wait(1)
+                until not _isCurrentRun(runId)
+                    or tick() - started >= 350
                     or not Players.LocalPlayer.Character
                     or not Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                     or Players.LocalPlayer.Character.HumanoidRootPart.Position ~= OldPosition
-                if tick() - started >= 350 then
+                if _isCurrentRun(runId) and tick() - started >= 350 then
                     Kaitun.HopServer()
                 end
             end
@@ -4263,8 +4898,9 @@ end
 
 -- [Factory #101] Updates FarmTask and AutoItem UI labels every 1s
 BloxFruitsGameplay.FarmTaskUI = function(_, _, captures)
+    local runId = _kaitunRunId
     return function()
-        while task.wait(1) do
+        while _isCurrentRun(runId) and task.wait(1) do
             pcall(function()
                 local farmTaskText = getgenv().CurrentFarmTask
                 if getgenv().CurrentFarmTaskDoing then
@@ -4320,6 +4956,7 @@ BloxFruitsGameplay.MobControl = function(captures)
         end
 
         if distance(mobCF) <= 200 then
+            Kaitun.AddVelocity(mobCF, true)
             player.Character.HumanoidRootPart.CFrame = Kaitun.CalDirection(mobCF) * CFrame.new(0, 15, 0)
         else
             Kaitun.TP1(Kaitun.CalDirection(mobCF) * CFrame.new(0, 30, 0))
@@ -5807,7 +6444,9 @@ function MomentSteps.BananaTree(self, ctx, getEvent)
             if GetDistance(target) <= 14 then
                 break
             end
-            local targetPos = target:IsA("BasePart") and target.Position or target:GetPivot().Position
+            local targetPos = (target:IsA("BasePart") and target.Position)
+                or (target:IsA("Model") and target:GetPivot().Position)
+                or loc.BasePos.Position
             Kaitun.TP1(CFrame.new(targetPos) * CFrame.new(0, 3, 8))
         end
 
@@ -6644,31 +7283,6 @@ function RuntimeHelpers.OptimizeMapParts()
     end
 end
 
--- [fn_399 / K5471] Builds event tracker payload for novatrackstart.org endpoints
-function RuntimeHelpers.BuildTrackerPayload(endpointUrl, detail, trackerKey)
-    if not endpointUrl then
-        return nil, nil
-    end
-    local url = endpointUrl
-    if trackerKey and trackerKey ~= "" and not string.find(url, "key=") then
-        local sep = string.find(url, "%?") and "&key=" or "?key="
-        url = url .. sep .. trackerKey
-    end
-    local worldIdx = SeaIndex
-        or (game.PlaceId == 7449423635 and 3)
-        or (game.PlaceId == 4442272183 and 2)
-        or 1
-    local payload = {
-        jobId = game.JobId,
-        placeId = tostring(game.PlaceId),
-        world = "Sea" .. tostring(worldIdx),
-        accounts = 1,
-        username = Players.LocalPlayer.Name,
-        detail = detail,
-    }
-    return url, payload
-end
-
 -- [fn_197 / K294] Parses Blox Fruits notification banners for Pirate Raid, Fire Essence, Dimension Loading
 function RuntimeHelpers.HandleNotificationText(text)
     if not text or text == "" then
@@ -6741,6 +7355,13 @@ function RuntimeHelpers.ResolveItemConfig(itemId, itemConfigStorage)
     if not tonumber(itemId) then
         return nil
     end
+    if not itemConfigStorage then
+        local cached = _itemConfigCache[itemId]
+        if cached ~= nil then
+            return (cached ~= _NIL_SENTINEL) and cached or nil
+        end
+    end
+
     local function unwrapResult(res)
         if not res then return nil end
         if res._ok then return res._ok end
@@ -6757,17 +7378,21 @@ function RuntimeHelpers.ResolveItemConfig(itemId, itemConfigStorage)
 
     local storage = itemConfigStorage
     if not storage then
-        local ok, mod = pcall(function()
-            return require(ReplicatedStorage.ItemConfig.Storage)
-        end)
-        storage = ok and mod or nil
+        local _, _, cachedCfg = _getItemReplication()
+        storage = cachedCfg
     end
     if storage and storage.match then
         local ok, raw = pcall(storage.match, itemId)
         local cfg = ok and unwrapResult(raw) or nil
         if type(cfg) == "table" and (cfg.Display or cfg.Index) then
+            if not itemConfigStorage then
+                _itemConfigCache[itemId] = cfg
+            end
             return cfg
         end
+    end
+    if not itemConfigStorage then
+        _itemConfigCache[itemId] = _NIL_SENTINEL
     end
     return nil
 end
@@ -6886,8 +7511,13 @@ function RuntimeHelpers.ReadReplicatedInventory(forceRefresh, itemRepService, it
 
     local listOut = {}
     local byName = {}
-    local svc = itemRepService or (ReplicatedStorage:FindFirstChild("ItemReplicationService") and require(ReplicatedStorage.ItemReplicationService))
-    local keys = itemRepKeys or (ReplicatedStorage:FindFirstChild("ItemReplicationService") and ReplicatedStorage.ItemReplicationService:FindFirstChild("Keys") and require(ReplicatedStorage.ItemReplicationService.Keys))
+    local svc = itemRepService
+    local keys = itemRepKeys
+    if not svc or not keys then
+        local cachedSvc, cachedKeys = _getItemReplication()
+        svc = svc or cachedSvc
+        keys = keys or cachedKeys
+    end
 
     if svc and keys and svc.GetItems then
         local masteryById = {}
@@ -7140,8 +7770,6 @@ local function _bindInternalAliases()
     checkfireessence = Kaitun.checkfireessence
     SaveSettings2 = Kaitun.SaveSettings2
     LoadSettings2 = Kaitun.LoadSettings2
-    buglog = Kaitun.buglog
-    PostWebhook = Kaitun.PostWebhook
 
     AllMelees = Kaitun.AllMelees
     AllFuncs = Kaitun.AllFuncs
@@ -7153,89 +7781,32 @@ local function _bindInternalAliases()
     MeleeReqs = Kaitun.MeleeReqs
     MeleeDatas = Kaitun.MeleeDatas
     GodMaterials = Kaitun.GodMaterials
-    NoClip = Kaitun.Gameplay and Kaitun.Gameplay.Noclip and Kaitun.Gameplay.Noclip(nil, { LocalPlayer })
+    NoClip = Kaitun.Gameplay and Kaitun.Gameplay.Noclip and Kaitun.Gameplay.Noclip({ LocalPlayer })
+    GetNearSpawn = Kaitun.GetNearSpawn
+    CheckOwnedItem = Kaitun.CheckOwnedItem
+    browhat = Kaitun.MeleeBuyRemotes
+    LoadItem = function(itemName)
+        if CommF then
+            pcall(function()
+                CommF:InvokeServer("LoadItem", itemName)
+            end)
+        end
+    end
 end
 
 function Kaitun.Init()
+    print("[Kaitun] Starting Kaitun.Init()...")
+    _kaitunRunId += 1
+    if getgenv then
+        getgenv()._KAITUN_RUN_ID = _kaitunRunId
+    end
     _bindInternalAliases()
     NAH = (getgenv and getgenv().NAH) or NAH
     if getgenv then
         getgenv().NAH = NAH
     end
-    Character = LocalPlayer and (LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait())
-    pcall(function()
-        CommF = ReplicatedStorage:WaitForChild("Remotes", 15):WaitForChild("CommF_", 15)
-    end)
-    pcall(function()
-        ScriptStorage.PlayerData = LocalPlayer:WaitForChild("Data", 15)
-        PlrData = ScriptStorage.PlayerData
-    end)
-    pcall(function() Quests = require(ReplicatedStorage.Quests) end)
-    pcall(function() GuideModule = require(ReplicatedStorage.GuideModule) end)
-    pcall(function() Net = require(ReplicatedStorage.Modules.Net) end)
 
-    -- 1. Load & merge saved melee progression data
-    local defaultData = { Melee = {} }
-    for _, style in ipairs(Kaitun.AllMelees) do
-        defaultData.Melee[style] = { Owned = false, Mas400 = false }
-    end
-    DataSave = Kaitun.LoadSettings2() or {}
-    RuntimeHelpers.DeepMergeDefaults(defaultData, DataSave)
-    Kaitun.SaveSettings2()
-
-    -- 2. Apply optional FPS cap & low-graphics map optimization
-    if NAH and NAH.LockFps then
-        task.spawn(RuntimeHelpers.ApplyFpsCap)
-    end
-    if NAH and NAH.DeleteMap then
-        pcall(RuntimeHelpers.ApplyLowGraphics)
-        task.spawn(RuntimeHelpers.OptimizeMapParts)
-    end
-
-    -- 3. Initialize FastAttack, QuestsCFrame, Movement state, and MobSpawns
-    FastAttack = {
-        Debounce = 0,
-        ComboDebounce = 0,
-        M1Combo = 0,
-        GetComb = Kaitun.GetComb,
-        attack = Kaitun.attack,
-    }
-    QuestsCFrame = setmetatable({}, { __index = Kaitun.QuestsCFrameIndex })
-    getgenv().Movement = getgenv().Movement or { LastTeleportAt = 0, Target = nil }
-
-    local mobSpawns = {}
-    RuntimeHelpers.LoadMobSpawns(mobSpawns)
-    ScriptStorage.MobSpawns = mobSpawns
-    pcall(Kaitun.BuildSpawnLocationsByRegion)
-    Kaitun.Notify("Loaded MobSpawns...")
-
-    -- 4. Connect core UI/world listeners (Kick guard, Fruit scanner, Notifications, CommE)
-    pcall(function()
-        local cg = game:GetService("CoreGui")
-        local rpg = cg and cg:FindFirstChild("RobloxPromptGui")
-        local overlay = rpg and rpg:FindFirstChild("promptOverlay")
-        if overlay then
-            overlay.ChildAdded:Connect(Kaitun.CheckKick)
-        end
-    end)
-    workspace.ChildAdded:Connect(Kaitun.CheckFruit)
-    pcall(function()
-        LocalPlayer.PlayerGui.Notifications.ChildAdded:Connect(function(child)
-            if child and child:IsA("TextLabel") then
-                RuntimeHelpers.HandleNotificationText(child.Text)
-            end
-        end)
-    end)
-    pcall(function()
-        ReplicatedStorage.Remotes.CommE.OnClientEvent:Connect(function(tag)
-            if type(tag) == "string" and string.find(tag, "Item") then
-                Kaitun.RefreshInventory()
-            end
-        end)
-    end)
-
-    -- 5. Build HUD & start Bonus Moments listener + core gameplay loops
-    pcall(Kaitun.RefreshInventory)
+    -- Build HUD first so startup progress is immediately visible
     local hudGui = Kaitun.CreateAkikiUI({ name = "KaitunGodHUD", displayOrder = 999 })
     local hudFrame = Instance.new("Frame")
     hudFrame.Size = UDim2.new(0, 320, 0, 90)
@@ -7269,9 +7840,103 @@ function Kaitun.Init()
         end,
     }
 
+    Character = LocalPlayer and (LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait())
+    pcall(function()
+        CommF = ReplicatedStorage:WaitForChild("Remotes", 15):WaitForChild("CommF_", 15)
+    end)
+    pcall(function()
+        ScriptStorage.PlayerData = LocalPlayer:WaitForChild("Data", 15)
+        PlrData = ScriptStorage.PlayerData
+    end)
+    pcall(function() Quests = require(ReplicatedStorage.Quests) end)
+    pcall(function() GuideModule = require(ReplicatedStorage.GuideModule) end)
+    pcall(function() Net = require(ReplicatedStorage.Modules.Net) end)
+
+    -- 1. Load & merge saved melee progression data
+    local defaultData = { Melee = {} }
+    for _, style in ipairs(Kaitun.AllMelees) do
+        defaultData.Melee[style] = { Owned = false, Mas400 = false }
+    end
+    local okLoad, loaded = pcall(Kaitun.LoadSettings2)
+    DataSave = (okLoad and type(loaded) == "table" and loaded) or {}
+    RuntimeHelpers.DeepMergeDefaults(defaultData, DataSave)
+    pcall(Kaitun.SaveSettings2)
+
+    -- 2. Apply optional FPS cap & low-graphics map optimization
+    if NAH and NAH.LockFps then
+        task.spawn(RuntimeHelpers.ApplyFpsCap)
+    end
+    if NAH and NAH.DeleteMap then
+        pcall(RuntimeHelpers.ApplyLowGraphics)
+        task.spawn(RuntimeHelpers.OptimizeMapParts)
+    end
+
+    -- 3. Initialize FastAttack, QuestsCFrame, Movement state, and MobSpawns
+    FastAttack = {
+        Debounce = 0,
+        ComboDebounce = 0,
+        M1Combo = 0,
+        GetComb = Kaitun.GetComb,
+        attack = Kaitun.attack,
+    }
+    QuestsCFrame = setmetatable({}, { __index = Kaitun.QuestsCFrameIndex })
+    getgenv().Movement = getgenv().Movement or { LastTeleportAt = 0, Target = nil }
+
+    local mobSpawns = {}
+    pcall(RuntimeHelpers.LoadMobSpawns, mobSpawns)
+    ScriptStorage.MobSpawns = mobSpawns
+    pcall(Kaitun.BuildSpawnLocationsByRegion)
+    Kaitun.Notify("Loaded MobSpawns...")
+
+    -- 4. Connect core UI/world listeners via ManageConnection (prevents duplicate listeners on re-run)
+    if LocalPlayer then
+        Kaitun.ManageConnection(LocalPlayer.CharacterAdded, "CharacterAdded", function(newChar)
+            Character = newChar
+        end, true)
+    end
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        local rpg = cg and cg:FindFirstChild("RobloxPromptGui")
+        local overlay = rpg and rpg:FindFirstChild("promptOverlay")
+        if overlay then
+            Kaitun.ManageConnection(overlay.ChildAdded, "CheckKick", Kaitun.CheckKick, true)
+        end
+    end)
+    pcall(function()
+        Kaitun.ManageConnection(workspace.ChildAdded, "CheckFruit", Kaitun.CheckFruit, true)
+    end)
+    pcall(function()
+        Kaitun.ManageConnection(LocalPlayer.PlayerGui.Notifications.ChildAdded, "Notifications", function(child)
+            if child and child:IsA("TextLabel") then
+                RuntimeHelpers.HandleNotificationText(child.Text)
+            end
+        end, true)
+    end)
+    pcall(function()
+        Kaitun.ManageConnection(ReplicatedStorage.Remotes.CommE.OnClientEvent, "CommEInv", function(tag)
+            if type(tag) == "string" and string.find(tag, "Item") then
+                Kaitun.RefreshInventory()
+            end
+        end, true)
+    end)
+
+    -- 5. Start Bonus Moments listener + core gameplay loops
+    pcall(Kaitun.RefreshInventory)
     local momentEventLog = {}
     local activeMoments = {}
     RuntimeHelpers.StartBonusMomentsListener(momentEventLog, activeMoments)
+
+    taskFunctions = {
+        ["Do Secret Quest"] = function()
+            if Kaitun.SecretQuest and Kaitun.SecretQuest.AutoSecretQuest then
+                Kaitun.SecretQuest:AutoSecretQuest()
+            end
+        end,
+        ["Auto Second Sea"] = function() Kaitun.AutoSecondSea() end,
+        ["Auto Third Sea"] = function() Kaitun.AutoThirdSea() end,
+        ["Auto Hallow Scythe"] = function() Kaitun.AutoHallowScythe() end,
+        ["Getting Pole"] = function() Kaitun.FarmThunderGod(SeaIndex == 1) end,
+    }
 
     local farmQueue = Kaitun.PriorityQueue.new()
     local raidHelper = {
@@ -7279,7 +7944,7 @@ function Kaitun.Init()
         AutoRaid = function() task.wait(1) end,
     }
     task.spawn(Kaitun.Gameplay.FarmTaskUI(nil, nil, { hudController }))
-    task.spawn(Kaitun.Gameplay.BossChecker(nil, { [1] = Kaitun.BossTracker }))
+    task.spawn(Kaitun.Gameplay.BossChecker())
     task.spawn(Kaitun.Gameplay.QueuePusher(nil, { Kaitun.TaskPriorities, farmQueue, { nil, nil, nil, 1, {} } }))
     task.spawn(Kaitun.Gameplay.MainFarmLoop(nil, { raidHelper, farmQueue }))
     task.spawn(Kaitun.Gameplay.HopNearCheck())
@@ -7427,51 +8092,61 @@ Kaitun.FuncRequirements = {
     end,
 
     ["Do Sea 2 Quest"] = function(isSea1)
+        isSea1 = (isSea1 ~= nil) and isSea1 or (SeaIndex == 1)
         local lv = ScriptStorage.PlayerData.Level.Value
         return isSea1 and lv >= 700 and lv < 1500
     end,
 
     ["Bartilo Quest"] = function(isSea2)
-        return isSea2
-            and ScriptStorage.PlayerData.Level.Value >= 850
-            and CommF:InvokeServer("BartiloQuestProgress", "Bartilo") ~= 3
+        isSea2 = (isSea2 ~= nil) and isSea2 or (SeaIndex == 2)
+        if not isSea2 or ScriptStorage.PlayerData.Level.Value < 850 then
+            return false
+        end
+        return _cachedCommF("bartilo", 15, "BartiloQuestProgress", "Bartilo") ~= 3
     end,
 
     ["Auto Third Sea"] = function(isSea2)
-        return isSea2
-            and ScriptStorage.PlayerData.Level.Value >= 1500
-            and CommF:InvokeServer("BartiloQuestProgress", "Bartilo") == 3
+        isSea2 = (isSea2 ~= nil) and isSea2 or (SeaIndex == 2)
+        if not isSea2 or ScriptStorage.PlayerData.Level.Value < 1500 then
+            return false
+        end
+        return _cachedCommF("bartilo", 15, "BartiloQuestProgress", "Bartilo") == 3
     end,
 
     ["Evo Race V2"] = function()
-        return ScriptStorage.PlayerData.Level.Value >= 850
-            and NAH and NAH.UpRace
-            and CommF:InvokeServer("BartiloQuestProgress", "Bartilo") == 3
+        if ScriptStorage.PlayerData.Level.Value < 850 or not (NAH and NAH.UpRace) then
+            return false
+        end
+        return _cachedCommF("bartilo", 15, "BartiloQuestProgress", "Bartilo") == 3
     end,
 
     ["Getting Yama"] = function(isSea3)
+        isSea3 = (isSea3 ~= nil) and isSea3 or (SeaIndex == 3)
         if not isSea3 or (ScriptStorage.PlrInventory and ScriptStorage.PlrInventory.Yama) then
             return false
         end
-        return (CommF:InvokeServer("EliteHunter", "Progress") or 0) >= 30
+        return (_cachedCommF("elite_prog", 15, "EliteHunter", "Progress") or 0) >= 30
     end,
 
     ["Getting Tushita"] = function(isSea3)
+        isSea3 = (isSea3 ~= nil) and isSea3 or (SeaIndex == 3)
         if not isSea3 then
             return false
         end
-        local progress = CommF:InvokeServer("TushitaProgress")
-        return progress and progress.OpenedDoor and not progress.KilledLongma
+        local progress = _cachedCommF("tushita_prog", 15, "TushitaProgress")
+        return type(progress) == "table" and progress.OpenedDoor == true and not progress.KilledLongma
     end,
 
     ["Farming Elite"] = function(isSea3)
+        isSea3 = (isSea3 ~= nil) and isSea3 or (SeaIndex == 3)
         if not isSea3 or not _G.CurrentElite or not Kaitun.skidymf(_G.CurrentElite) then
             return false
         end
-        return (CommF:InvokeServer("EliteHunter", "Progress") or 0) < 30
+        return (_cachedCommF("elite_prog", 15, "EliteHunter", "Progress") or 0) < 30
     end,
 
     ["Get Mirror"] = function(isSea3)
+        isSea3 = (isSea3 ~= nil) and isSea3 or (SeaIndex == 3)
         if not (NAH and NAH.FarmItems and NAH.FarmItems.GetMirrorFactorWhenHaveCup) then
             return false
         end
@@ -7482,6 +8157,7 @@ Kaitun.FuncRequirements = {
     end,
 
     ["Find Valkyrie Helm"] = function(isSea3)
+        isSea3 = (isSea3 ~= nil) and isSea3 or (SeaIndex == 3)
         return isSea3
             and not (ScriptStorage.PlrInventory and ScriptStorage.PlrInventory["Valkyrie Helm"])
             and Bosses["rip_indra True Form"] ~= nil
@@ -7497,15 +8173,19 @@ Kaitun.FuncRequirements = {
     end,
 
     ["Find Waterkey"] = function(isSea2)
-        return isSea2
-            and typeof(CommF:InvokeServer("BuySharkmanKarate", true)) == "string"
-            and not Kaitun.check2xexp()
+        isSea2 = (isSea2 ~= nil) and isSea2 or (SeaIndex == 2)
+        if not isSea2 or Kaitun.check2xexp() then
+            return false
+        end
+        return typeof(_cachedCommF("sharkman_chk", 15, "BuySharkmanKarate", true)) == "string"
     end,
 }
 
 
 if not (getgenv and getgenv().KAITUN_NO_AUTO_INIT) then
-    Kaitun.Init()
+    xpcall(Kaitun.Init, function(err)
+        warn("[Kaitun Init Error]", tostring(err), debug.traceback())
+    end)
 end
 
 return Kaitun
